@@ -43,8 +43,7 @@ module output_reservation_controller #(
     // Reservation Status & Diagnostic Flags
     output logic                              output_locked,
     output logic [$clog2(NUM_INPUTS)-1:0]     locked_owner,
-    output logic                              hang_alert,
-    output logic                              early_tail_err
+    output logic                              hang_alert
 );
 
     // --------------------------------------------------------------------------
@@ -85,16 +84,23 @@ module output_reservation_controller #(
     wire  [OWNER_WIDTH-1:0]         arb_grant_idx;
 
     always_comb begin
-        for (int i = 0; i < int'(NUM_INPUTS); i++) begin
-            if (!output_locked) begin
+        if (!rst_n) begin
+            arb_req = '0;
+        end else if (!output_locked) begin
+            for (int i = 0; i < int'(NUM_INPUTS); i++) begin
                 // Ingress can only initiate a new packet transfer with HEAD or SINGLE
                 arb_req[i] = req[i] && (
                     (flit_type_arr[i] == flexnoc_pkg::FLIT_HEAD) ||
                     (flit_type_arr[i] == flexnoc_pkg::FLIT_SINGLE)
                 );
-            end else begin
-                // While locked, competing requests are masked out of the arbiter
-                arb_req[i] = 1'b0;
+            end
+        end else begin
+            for (int i = 0; i < int'(NUM_INPUTS); i++) begin
+                // While locked, all competing requests are masked out of the arbiter;
+                // only the active locked owner is exposed so round_robin_arbiter
+                // observes grant_valid == 1 and comb_grant_idx == locked_owner during
+                // the accepted TAIL transfer, advancing priority_ptr atomically on packet completion.
+                arb_req[i] = (i == int'(locked_owner)) && req[locked_owner];
             end
         end
     end
@@ -120,17 +126,27 @@ module output_reservation_controller #(
     wire                            egress_handshake;
 
     always_comb begin
-        if (!output_locked) begin
+        if (!rst_n) begin
+            grant            = '0;
+            grant_valid      = 1'b0;
+            grant_idx        = '0;
+            comb_active_idx  = '0;
+            comb_has_flit    = 1'b0;
+            out_valid        = 1'b0;
+            active_flit_type = flexnoc_pkg::FLIT_HEAD;
+        end else if (!output_locked) begin
             // Unlocked: Driven by arbiter grant
-            grant           = arb_grant;
-            grant_valid     = arb_grant_valid;
-            grant_idx       = arb_grant_idx;
-            comb_active_idx = arb_grant_idx;
-            comb_has_flit   = arb_grant_valid;
+            grant            = arb_grant;
+            grant_valid      = arb_grant_valid;
+            grant_idx        = arb_grant_idx;
+            comb_active_idx  = arb_grant_idx;
+            comb_has_flit    = arb_grant_valid;
+            out_valid        = grant_valid;
+            active_flit_type = flit_type_arr[comb_active_idx];
         end else begin
             // Locked: Forced strictly to locked_owner if owner has an active flit
-            comb_active_idx = locked_owner;
-            comb_has_flit   = req[locked_owner];
+            comb_active_idx  = locked_owner;
+            comb_has_flit    = req[locked_owner];
             if (comb_has_flit) begin
                 grant       = (NUM_INPUTS'(1'b1) << locked_owner);
                 grant_valid = 1'b1;
@@ -139,11 +155,10 @@ module output_reservation_controller #(
                 grant       = '0;
                 grant_valid = 1'b0;
             end
-            grant_idx       = locked_owner;
+            grant_idx        = locked_owner;
+            out_valid        = grant_valid;
+            active_flit_type = flit_type_arr[comb_active_idx];
         end
-
-        out_valid        = grant_valid;
-        active_flit_type = flit_type_arr[comb_active_idx];
     end
 
     // Canonical Transfer Event: out_valid && out_ready
@@ -160,7 +175,6 @@ module output_reservation_controller #(
             locked_owner    <= '0;
             hang_timer      <= '0;
             hang_alert      <= 1'b0;
-            early_tail_err  <= 1'b0;
         end else begin
             // ------------------------------------------------------------------
             // 1. Output Reservation Lifecycle (CTR-02, CTR-04, CTR-05, CTR-07)
@@ -170,7 +184,6 @@ module output_reservation_controller #(
                 if (egress_handshake && (active_flit_type == flexnoc_pkg::FLIT_HEAD)) begin
                     output_locked  <= 1'b1;
                     locked_owner   <= arb_grant_idx;
-                    early_tail_err <= 1'b0;
                 end
             end else begin
                 // Lock Release on accepted FLIT_TAIL
@@ -231,10 +244,15 @@ module output_reservation_controller #(
                            locked_owner, grant);
             end
 
-            // Invariant 3: Competing requests cannot acquire lock while locked
+            // Invariant 3: Competing requests cannot be admitted to arbiter while locked
             if (output_locked) begin
-                assert (arb_req == {NUM_INPUTS{1'b0}}) else
-                    $error("[ORC] Invariant violation: Arbiter requests active while output_locked! arb_req=%b", arb_req);
+                for (int i = 0; i < int'(NUM_INPUTS); i++) begin
+                    if (i != int'(locked_owner)) begin
+                        assert (arb_req[i] == 1'b0) else
+                            $error("[ORC] Invariant violation: Competing port %0d requested while output_locked to %0d! arb_req=%b",
+                                   i, locked_owner, arb_req);
+                    end
+                end
             end
         end
     end
