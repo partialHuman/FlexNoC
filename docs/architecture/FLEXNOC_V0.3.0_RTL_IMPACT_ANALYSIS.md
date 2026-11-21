@@ -221,6 +221,7 @@ One ORC is dedicated to each egress port ($o \in [0, 4]$).
   - Condition: `output_locked[o] && egress_handshake[o] && ((flit_type == FLIT_TAIL) || early_tail_err)`
   - Action at `posedge clk`:
     $$\text{output\_locked}[o] \le 1'b0; \quad \text{locked\_owner}[o] \le 3'd0;$$
+  - *Note on `early_tail_err` Ownership*: Premature packet termination (`ANOM_01_EARLY_TAIL`) arrives with `flit_type == FLIT_TAIL`, releasing the lock naturally via the `FLIT_TAIL` egress handshake. Flit counter validation and framing anomaly tracking are owned strictly by the Ingress Port Controller (IPC) in M3. The standalone ORC receives `in_flit_type` and does not define a separate stub port for `early_tail_err`.
 - **Priority Pointer Advance**:
   - Advance arbiter pointer `priority_ptr` strictly when `egress_handshake[o]` occurs for `FLIT_TAIL` or `FLIT_SINGLE`. Gated during `FLIT_HEAD` and `FLIT_BODY`.
 - **Hang Alert Watchdog**:
