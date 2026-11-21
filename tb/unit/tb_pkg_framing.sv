@@ -185,16 +185,38 @@ module tb_pkg_framing;
             dec_len_1  = decode_pkt_len(wire_len_1);
             check("3.4a: L=1 encoded as 4'd0", wire_len_1 === 4'd0);
             check("3.4b: L=1 decoded as 5'd1", dec_len_1 === 5'd1);
+            check("3.4c: L=1 arithmetic 4'(1 - 1) == 0", wire_len_1 == 4'd0);
         end
 
-        // Test boundary L = 16
+        // Test boundary L = 2
+        begin
+            logic [3:0] wire_len_2;
+            logic [4:0] dec_len_2;
+            wire_len_2 = encode_pkt_len(5'd2);
+            dec_len_2  = decode_pkt_len(wire_len_2);
+            check("3.4d: L=2 encoded as 4'd1", wire_len_2 === 4'd1);
+            check("3.4e: L=2 decoded as 5'd2", dec_len_2 === 5'd2);
+        end
+
+        // Test boundary L = 15
+        begin
+            logic [3:0] wire_len_15;
+            logic [4:0] dec_len_15;
+            wire_len_15 = encode_pkt_len(5'd15);
+            dec_len_15  = decode_pkt_len(wire_len_15);
+            check("3.5a: L=15 encoded as 4'd14", wire_len_15 === 4'd14);
+            check("3.5b: L=15 decoded as 5'd15", dec_len_15 === 5'd15);
+        end
+
+        // Test boundary L = 16 (Refactored arithmetic check: 4'(16 - 1) == 15 without underflow)
         begin
             logic [3:0] wire_len_16;
             logic [4:0] dec_len_16;
             wire_len_16 = encode_pkt_len(5'd16);
             dec_len_16  = decode_pkt_len(wire_len_16);
-            check("3.5a: L=16 encoded as 4'd15", wire_len_16 === 4'd15);
-            check("3.5b: L=16 decoded as 5'd16", dec_len_16 === 5'd16);
+            check("3.5c: L=16 encoded as 4'd15", wire_len_16 === 4'd15);
+            check("3.5d: L=16 decoded as 5'd16", dec_len_16 === 5'd16);
+            check("3.5e: L=16 refactored arithmetic (5'd16 - 5'd1) evaluates to 5'd15", 4'(5'd16 - 5'd1) === 4'd15);
         end
 
         // Exhaustive sweep for all L in [1, 16]
@@ -205,6 +227,13 @@ module tb_pkg_framing;
             d = decode_pkt_len(w);
             check($sformatf("3.6: Length roundtrip L=%0d (wire=%0d)", l, w), d === 5'(l));
             check($sformatf("3.7: Wire encoding L=%0d is exactly L-1", l), w === 4'(l - 1));
+        end
+
+        // Zero and boundary edge case tests
+        begin
+            check("3.8a: encode_pkt_len(0) clamps to 4'd0", encode_pkt_len(5'd0) === 4'd0);
+            check("3.8b: decode_pkt_len(0) evaluates to 5'd1", decode_pkt_len(4'd0) === 5'd1);
+            check("3.8c: decode_pkt_len(15) evaluates to 5'd16", decode_pkt_len(4'd15) === 5'd16);
         end
 
         // Test header length extraction helpers

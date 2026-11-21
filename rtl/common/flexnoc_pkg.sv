@@ -108,7 +108,7 @@ package flexnoc_pkg;
     function automatic logic [WIRE_LEN_WIDTH-1:0] encode_pkt_len(
         input logic [DECODED_LEN_WIDTH-1:0] pkt_len
     );
-        encode_pkt_len = (pkt_len > 5'd0) ? (pkt_len[WIRE_LEN_WIDTH-1:0] - 4'd1) : 4'd0;
+        encode_pkt_len = (pkt_len > 5'd0) ? 4'(pkt_len - 5'd1) : 4'd0;
     endfunction
 
     // Combinational next-state flit counter logic with saturation at 31
