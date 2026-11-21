@@ -18,12 +18,12 @@ module tb_output_reservation_controller;
     localparam int unsigned CUSTOM_TIMEOUT = 40;
 
     logic                           clk;
-    logic                           rst_n;
+    logic                           rst_n = 0;
 
     // DUT 1: Standard Instance (Default 10,000 Cycle Watchdog Timeout)
-    logic [NUM_INPUTS-1:0]          req;
-    logic [(NUM_INPUTS*2)-1:0]      in_flit_type;
-    logic                           out_ready;
+    logic [NUM_INPUTS-1:0]          req = '0;
+    logic [(NUM_INPUTS*2)-1:0]      in_flit_type = '0;
+    logic                           out_ready = 1;
     wire                            out_valid;
     wire  [NUM_INPUTS-1:0]          grant;
     wire                            grant_valid;
@@ -31,7 +31,6 @@ module tb_output_reservation_controller;
     wire                            output_locked;
     wire  [$clog2(NUM_INPUTS)-1:0]  locked_owner;
     wire                            hang_alert;
-    wire                            early_tail_err;
 
     output_reservation_controller #(
         .NUM_INPUTS         (NUM_INPUTS),
@@ -48,14 +47,13 @@ module tb_output_reservation_controller;
         .grant_idx     (grant_idx),
         .output_locked (output_locked),
         .locked_owner  (locked_owner),
-        .hang_alert    (hang_alert),
-        .early_tail_err(early_tail_err)
+        .hang_alert    (hang_alert)
     );
 
     // DUT 2: Customized Instance (Per-Instance Override: 40 Cycle Timeout)
-    logic [NUM_INPUTS-1:0]          custom_req;
-    logic [(NUM_INPUTS*2)-1:0]      custom_in_flit_type;
-    logic                           custom_out_ready;
+    logic [NUM_INPUTS-1:0]          custom_req = '0;
+    logic [(NUM_INPUTS*2)-1:0]      custom_in_flit_type = '0;
+    logic                           custom_out_ready = 1;
     /* verilator lint_off UNUSEDSIGNAL */
     wire                            custom_out_valid;
     wire  [NUM_INPUTS-1:0]          custom_grant;
@@ -67,9 +65,6 @@ module tb_output_reservation_controller;
     wire  [$clog2(NUM_INPUTS)-1:0]  custom_locked_owner;
     /* verilator lint_on UNUSEDSIGNAL */
     wire                            custom_hang_alert;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire                            custom_early_tail_err;
-    /* verilator lint_on UNUSEDSIGNAL */
 
     output_reservation_controller #(
         .NUM_INPUTS         (NUM_INPUTS),
@@ -86,8 +81,7 @@ module tb_output_reservation_controller;
         .grant_idx     (custom_grant_idx),
         .output_locked (custom_output_locked),
         .locked_owner  (custom_locked_owner),
-        .hang_alert    (custom_hang_alert),
-        .early_tail_err(custom_early_tail_err)
+        .hang_alert    (custom_hang_alert)
     );
 
     // 100 MHz Clock Generator
@@ -143,13 +137,19 @@ module tb_output_reservation_controller;
         check("1.3: grant_valid is 0 with no req during reset", grant_valid === 1'b0);
         check("1.4: out_valid is 0 during reset", out_valid === 1'b0);
         check("1.5: hang_alert is 0 during reset", hang_alert === 1'b0);
-        check("1.6: early_tail_err is 0 during reset", early_tail_err === 1'b0);
+
+        // Verify combinational outputs remain zero even if req is asserted during reset
+        req = 5'b11111;
+        #1;
+        check("1.6: grant_valid is forced 0 during reset even with active req", grant_valid === 1'b0);
+        check("1.7: out_valid is forced 0 during reset even with active req", out_valid === 1'b0);
+        req = '0;
 
         @(posedge clk);
         rst_n = 1;
         @(posedge clk);
         #1;
-        check("1.7: Post-reset output_locked remains 0", output_locked === 1'b0);
+        check("1.8: Post-reset output_locked remains 0", output_locked === 1'b0);
 
         // ----------------------------------------------------------------------
         // Test 2: Solo Requests Across All Five Ingress Contenders
@@ -193,45 +193,114 @@ module tb_output_reservation_controller;
         end
 
         // ----------------------------------------------------------------------
-        // Test 3: Simultaneous HEAD Requests & Round-Robin Rotation (Inv 1, 2)
+        // Test 3: Persistent Multi-Round Contention & Scoreboard Verification (Inv 1, 2)
         // ----------------------------------------------------------------------
-        $display("--- 3. Simultaneous HEAD Requests & Strict Rotation ---");
-        // All 5 ingress ports present FLIT_HEAD simultaneously
+        $display("--- 3. Persistent Multi-Round Contention & Scoreboard Verification ---");
+        // All 5 ingress ports continuously assert requests
         for (int p = 0; p < NUM_INPUTS; p++) begin
             set_flit_type(p, FLIT_HEAD);
         end
         req = 5'b11111;
         out_ready = 1;
 
-        // Five packets should complete in exact round-robin rotation (0 -> 1 -> 2 -> 3 -> 4)
-        for (int exp_p = 0; exp_p < NUM_INPUTS; exp_p++) begin
-            #1;
-            check($sformatf("3.1: Expected winner %0d granted under 5-way contention", exp_p),
-                  grant_idx === 3'(exp_p));
-            check("3.2: Grant is strictly one-hot", $onehot(grant));
+        // Run 15 consecutive multi-flit packets across 3 full rotation rounds
+        begin
+            int exp_p;
+            for (int pkt = 0; pkt < 15; pkt++) begin
+                exp_p = pkt % NUM_INPUTS;
+                #1;
+                check($sformatf("3.1: Packet %0d (Round %0d) - Winner is Port %0d", pkt, pkt / 5, exp_p),
+                      grant_idx === 3'(exp_p));
+                check($sformatf("3.2: Packet %0d - Grant is strictly one-hot", pkt), $onehot(grant));
+                check($sformatf("3.3: Packet %0d - Priority ptr matches winner at start", pkt),
+                      dut_default.u_round_robin_arbiter.priority_ptr === 3'(exp_p));
 
-            // Clock edge of HEAD acceptance -> Lock acquires
-            @(posedge clk);
-            #1;
-            check($sformatf("3.3: Output locked to %0d", exp_p), output_locked === 1'b1 && locked_owner === 3'(exp_p));
+                // Handshake HEAD flit -> lock acquired
+                @(posedge clk);
+                #1;
+                check($sformatf("3.4: Packet %0d - Lock acquired by Port %0d", pkt, exp_p),
+                      output_locked === 1'b1 && locked_owner === 3'(exp_p));
+                check($sformatf("3.5: Packet %0d - Priority ptr held during HEAD", pkt),
+                      dut_default.u_round_robin_arbiter.priority_ptr === 3'(exp_p));
 
-            // Transmit 2 BODY flits under contention
-            for (int b = 1; b <= 2; b++) begin
+                // Stream BODY flit
                 set_flit_type(exp_p, FLIT_BODY);
                 #1;
-                check($sformatf("3.4: Port %0d BODY %0d maintains lock despite other requests", exp_p, b),
-                      grant === (1 << exp_p) && output_locked === 1'b1);
+                check($sformatf("3.6: Packet %0d - BODY granted to owner", pkt), grant === (1 << exp_p));
                 @(posedge clk);
-            end
+                #1;
+                check($sformatf("3.7: Packet %0d - Priority ptr held during BODY", pkt),
+                      dut_default.u_round_robin_arbiter.priority_ptr === 3'(exp_p));
 
-            // Transmit TAIL flit -> Lock releases, pointer advances
-            set_flit_type(exp_p, FLIT_TAIL);
-            #1;
-            @(posedge clk);
-            #1;
-            check($sformatf("3.5: Port %0d TAIL released lock cleanly", exp_p), output_locked === 1'b0);
+                // Stream TAIL flit -> releases lock and advances priority pointer
+                set_flit_type(exp_p, FLIT_TAIL);
+                #1;
+                check($sformatf("3.8: Packet %0d - TAIL granted to owner", pkt), grant === (1 << exp_p));
+                @(posedge clk);
+                #1;
+                check($sformatf("3.9: Packet %0d - TAIL released lock", pkt), output_locked === 1'b0);
+                check($sformatf("3.10: Packet %0d - Priority ptr advanced to %0d", pkt, (exp_p + 1) % 5),
+                      dut_default.u_round_robin_arbiter.priority_ptr === 3'((exp_p + 1) % 5));
+
+                // Port immediately re-requests FLIT_HEAD for persistent contention
+                set_flit_type(exp_p, FLIT_HEAD);
+                req[exp_p] = 1;
+            end
         end
 
+        req = '0;
+        @(posedge clk);
+
+        // ----------------------------------------------------------------------
+        // Test 3B: Anti-Starvation & Priority Retention Prevention
+        // ----------------------------------------------------------------------
+        $display("--- 3B. Anti-Starvation & Priority Retention Prevention ---");
+        // Reset controller to align priority pointer deterministically to 0
+        rst_n = 0;
+        @(posedge clk);
+        rst_n = 1;
+        @(posedge clk);
+
+        // Port 0 presents continuous packets while Ports 1 and 2 are waiting
+        req = 5'b00111; // Ports 0, 1, 2 contending
+        set_flit_type(0, FLIT_HEAD);
+        set_flit_type(1, FLIT_HEAD);
+        set_flit_type(2, FLIT_HEAD);
+        out_ready = 1;
+        #1;
+
+        // Port 0 wins its turn
+        check("3B.1: Port 0 wins initially", grant_idx === 3'd0);
+        @(posedge clk); // Lock to 0
+        set_flit_type(0, FLIT_TAIL);
+        @(posedge clk); // Complete Port 0
+        #1;
+        check("3B.2: Port 0 released lock", output_locked === 1'b0);
+
+        // Port 0 immediately re-asserts HEAD!
+        set_flit_type(0, FLIT_HEAD);
+        #1;
+        // Port 1 MUST WIN, proving Port 0 CANNOT retain priority or starve Port 1!
+        check("3B.3: Port 1 wins next (Port 0 cannot retain priority!)", grant_idx === 3'd1);
+        @(posedge clk); // Lock to 1
+        set_flit_type(1, FLIT_TAIL);
+        @(posedge clk); // Complete Port 1
+        #1;
+        set_flit_type(1, FLIT_HEAD);
+        #1;
+        // Port 2 MUST WIN next!
+        check("3B.4: Port 2 wins next (Port 0 cannot starve Port 2!)", grant_idx === 3'd2);
+        @(posedge clk); // Lock to 2
+        set_flit_type(2, FLIT_TAIL);
+        @(posedge clk); // Complete Port 2
+        #1;
+        set_flit_type(2, FLIT_HEAD);
+        #1;
+        // Now Port 0 finally wins its second packet!
+        check("3B.5: Port 0 only wins after round-robin cycle returns", grant_idx === 3'd0);
+        @(posedge clk);
+        set_flit_type(0, FLIT_TAIL);
+        @(posedge clk);
         req = '0;
         @(posedge clk);
 
@@ -261,6 +330,8 @@ module tb_output_reservation_controller;
         repeat (3) @(posedge clk);
         #1;
         check("4.6: Output remains securely locked after 3 bubble cycles", output_locked === 1'b1);
+        check("4.6b: Priority pointer held during owner bubble",
+              dut_default.u_round_robin_arbiter.priority_ptr === 3'd1);
 
         // Sender 2 resumes with TAIL
         req = 5'b00101; // Port 2 active with TAIL, Port 0 still waiting with HEAD
@@ -317,12 +388,16 @@ module tb_output_reservation_controller;
         #1;
         check("5.5: Stalled TAIL DOES NOT release lock (output_locked remains 1!)", output_locked === 1'b1);
         check("5.6: Owner remains 1", locked_owner === 3'd1);
+        check("5.6b: Stalled TAIL does NOT advance priority pointer",
+              dut_default.u_round_robin_arbiter.priority_ptr === 3'd1);
 
         // Release downstream stall -> TAIL handshakes and frees lock
         out_ready = 1;
         @(posedge clk);
         #1;
         check("5.7: Accepted TAIL releases lock exactly 1 cycle after ready assert", output_locked === 1'b0);
+        check("5.7b: Accepted TAIL advances priority pointer to 2",
+              dut_default.u_round_robin_arbiter.priority_ptr === 3'd2);
         req = '0;
         @(posedge clk);
 
@@ -341,6 +416,8 @@ module tb_output_reservation_controller;
         #1;
         check("6.3: output_locked REMAINS 0 after SINGLE flit (no persistent lock!)", output_locked === 1'b0);
         check("6.4: locked_owner remains 0", locked_owner === '0);
+        check("6.5: SINGLE advances priority pointer past Port 3 to 4",
+              dut_default.u_round_robin_arbiter.priority_ptr === 3'd4);
 
         req = '0;
         @(posedge clk);
@@ -450,9 +527,10 @@ module tb_output_reservation_controller;
         @(posedge clk);
 
         // ----------------------------------------------------------------------
-        // Test 10: Reset During Active Reservation (Inv 9)
+        // Test 10: Comprehensive Synchronous Reset Verification (Inv 9)
         // ----------------------------------------------------------------------
-        $display("--- 10. Mid-Flight Synchronous Reset Cleanup ---");
+        $display("--- 10. Comprehensive Synchronous Reset Cleanup ---");
+        // 10A: Reset mid-flight during active transfer (out_ready = 1)
         req = 5'b00100;
         set_flit_type(2, FLIT_HEAD);
         out_ready = 1;
@@ -460,7 +538,6 @@ module tb_output_reservation_controller;
         #1;
         check("10.1: Port 2 locked prior to reset", output_locked === 1'b1);
 
-        // Apply reset mid-flight while locked
         rst_n = 0;
         req   = '0;
         @(posedge clk);
@@ -469,20 +546,73 @@ module tb_output_reservation_controller;
         check("10.3: Reset clears locked_owner", locked_owner === '0);
         check("10.4: Reset clears hang_alert", hang_alert === 1'b0);
 
-        // Release reset
         rst_n = 1;
         @(posedge clk);
         #1;
         check("10.5: Post-reset controller is clean and ready", output_locked === 1'b0 && grant_valid === 1'b0);
 
-        // Verify clean subsequent transaction can lock after reset
-        req = 5'b00001;
-        set_flit_type(0, FLIT_HEAD);
+        // 10B: Reset during downstream backpressure / stall (out_ready = 0)
+        req = 5'b01000; // Port 3
+        set_flit_type(3, FLIT_HEAD);
+        out_ready = 1;
         @(posedge clk);
         #1;
-        check("10.6: Controller accepts new HEAD grant after reset", output_locked === 1'b1 && grant_valid === 1'b1);
-        req = '0;
+        check("10.6: Port 3 locked output before stall reset", output_locked === 1'b1 && locked_owner === 3'd3);
+
+        // Apply downstream backpressure mid-packet
+        set_flit_type(3, FLIT_BODY);
+        out_ready = 0;
+        repeat (3) @(posedge clk);
+        #1;
+        check("10.7: Locked while stalled before reset", output_locked === 1'b1 && out_ready === 1'b0);
+
+        // Assert reset during stall
+        rst_n = 0;
+        @(posedge clk);
+        #1;
+        check("10.8: Reset clears lock even while out_ready is 0", output_locked === 1'b0);
+        check("10.9: Reset forces grant_valid and out_valid to 0 while stalled", grant_valid === 1'b0 && out_valid === 1'b0);
         rst_n = 1;
+        req = '0;
+        out_ready = 1;
+        @(posedge clk);
+
+        // 10C: Reset under active watchdog alert (hang_alert == 1, out_ready == 0)
+        req = 5'b00001;
+        set_flit_type(0, FLIT_HEAD);
+        @(posedge clk); // Lock Port 0
+        set_flit_type(0, FLIT_BODY);
+        out_ready = 0;  // Stall downstream permanently to trigger watchdog
+        repeat (10000) @(posedge clk);
+        #1;
+        check("10.10: hang_alert active before reset", hang_alert === 1'b1 && output_locked === 1'b1);
+
+        // Assert reset while watchdog alert is active and out_ready is 0
+        rst_n = 0;
+        @(posedge clk);
+        #1;
+        check("10.11: Reset synchronously clears hang_alert", hang_alert === 1'b0);
+        check("10.12: Reset synchronously clears hang_timer to 0", dut_default.hang_timer === '0);
+        check("10.13: Reset synchronously clears output_locked under watchdog alert", output_locked === 1'b0);
+        rst_n = 1;
+        req = '0;
+        out_ready = 1;
+        @(posedge clk);
+
+        // 10D: Verify clean subsequent arbitration after reset
+        // Contention between Port 2 and Port 4: Port 2 must win (priority_ptr reset to 0)
+        req = 5'b10100; // Ports 2 and 4
+        set_flit_type(2, FLIT_HEAD);
+        set_flit_type(4, FLIT_HEAD);
+        #1;
+        check("10.14: Priority pointer reset to 0; Port 2 wins over Port 4", grant_idx === 3'd2);
+        @(posedge clk);
+        #1;
+        check("10.15: Port 2 lock acquired cleanly after reset sequence", output_locked === 1'b1 && locked_owner === 3'd2);
+        set_flit_type(2, FLIT_TAIL);
+        @(posedge clk);
+        req = '0;
+        @(posedge clk);
 
         // ----------------------------------------------------------------------
         // Test 11: Exhaustive Packet Length Encoder Verification (1 to 16)
