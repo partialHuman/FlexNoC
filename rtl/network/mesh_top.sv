@@ -11,12 +11,16 @@
 `default_nettype none
 
 module mesh_top #(
-    parameter int unsigned DATA_WIDTH  = 32,
-    parameter int unsigned X_WIDTH     = 2,
-    parameter int unsigned Y_WIDTH     = 2,
-    parameter int unsigned FIFO_DEPTH  = 4,
-    parameter int unsigned MESH_WIDTH  = 2,
-    parameter int unsigned MESH_HEIGHT = 2
+    parameter int unsigned DATA_WIDTH          = 32,
+    parameter int unsigned X_WIDTH             = 2,
+    parameter int unsigned Y_WIDTH             = 2,
+    parameter int unsigned FIFO_DEPTH          = 4,
+    parameter int unsigned MESH_WIDTH          = 2,
+    parameter int unsigned MESH_HEIGHT         = 2,
+    /* verilator lint_off UNUSEDPARAM */
+    parameter int unsigned HANG_TIMEOUT_CYCLES = flexnoc_pkg::DEFAULT_HANG_TIMEOUT_CYCLES,
+    /* verilator lint_on UNUSEDPARAM */
+    parameter bit          MULTI_FLIT_ENABLE   = 1'b0
 )(
     input  wire clk,
     input  wire rst_n,
@@ -35,8 +39,11 @@ module mesh_top #(
     output wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            out_local_valid,
     input  wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            out_local_ready,
 
-    // Diagnostics: OR-reduced error flags from all routers
-    output wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            status_err
+    // Diagnostics & Coordinated Reset Handshake
+    output wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            status_err,
+    output wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            status_framing_err,
+    output wire [(MESH_WIDTH*MESH_HEIGHT)-1:0]            status_hang_alert,
+    output wire                                           mesh_ready
 );
 
     // --------------------------------------------------------------------------
@@ -63,6 +70,17 @@ module mesh_top #(
     wire [DATA_WIDTH-1:0] ns_data  [0:MESH_HEIGHT-2][0:MESH_WIDTH-1];
     wire                  ns_valid [0:MESH_HEIGHT-2][0:MESH_WIDTH-1];
     wire                  ns_ready [0:MESH_HEIGHT-2][0:MESH_WIDTH-1];
+
+    // Aggregated Diagnostic and Readiness Buses
+    wire [(MESH_WIDTH*MESH_HEIGHT)-1:0] r_status_err_all;
+    wire [(MESH_WIDTH*MESH_HEIGHT)-1:0] r_status_framing_err_all;
+    wire [(MESH_WIDTH*MESH_HEIGHT)-1:0] r_status_hang_alert_all;
+    wire [(MESH_WIDTH*MESH_HEIGHT)-1:0] r_router_ready_all;
+
+    assign status_err         = r_status_err_all;
+    assign status_framing_err = r_status_framing_err_all;
+    assign status_hang_alert  = r_status_hang_alert_all;
+    assign mesh_ready         = rst_n && (&r_router_ready_all);
 
     // --------------------------------------------------------------------------
     // 2D Router Generation Grid
@@ -98,7 +116,10 @@ module mesh_top #(
                 wire                  r_router_ready;
                 /* verilator lint_on UNUSEDSIGNAL */
 
-                assign status_err[NODE_ID] = |r_status_err;
+                assign r_status_err_all[NODE_ID]         = |r_status_err;
+                assign r_status_framing_err_all[NODE_ID] = |r_status_framing_err;
+                assign r_status_hang_alert_all[NODE_ID]  = |r_status_hang_alert;
+                assign r_router_ready_all[NODE_ID]       = r_router_ready;
 
                 // --------------------------------------------------------------
                 // North Port Connectivity
@@ -180,14 +201,16 @@ module mesh_top #(
                 // Local Router Instance
                 // --------------------------------------------------------------
                 flexnoc_router #(
-                    .DATA_WIDTH (DATA_WIDTH),
-                    .X_WIDTH    (X_WIDTH),
-                    .Y_WIDTH    (Y_WIDTH),
-                    .FIFO_DEPTH (FIFO_DEPTH),
-                    .ROUTER_X   (x),
-                    .ROUTER_Y   (y),
-                    .MESH_WIDTH (MESH_WIDTH),
-                    .MESH_HEIGHT(MESH_HEIGHT)
+                    .DATA_WIDTH         (DATA_WIDTH),
+                    .X_WIDTH            (X_WIDTH),
+                    .Y_WIDTH            (Y_WIDTH),
+                    .FIFO_DEPTH         (FIFO_DEPTH),
+                    .ROUTER_X           (x),
+                    .ROUTER_Y           (y),
+                    .MESH_WIDTH         (MESH_WIDTH),
+                    .MESH_HEIGHT        (MESH_HEIGHT),
+                    .HANG_TIMEOUT_CYCLES(HANG_TIMEOUT_CYCLES),
+                    .MULTI_FLIT_ENABLE  (MULTI_FLIT_ENABLE)
                 ) u_router (
                     .clk   (clk),
                     .rst_n (rst_n),
