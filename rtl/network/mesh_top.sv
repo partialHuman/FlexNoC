@@ -93,6 +93,9 @@ module mesh_top #(
                 wire [4:0]            r_status_err;
                 wire [4:0]            r_status_fifo_full;
                 wire [4:0]            r_status_fifo_empty;
+                wire [4:0]            r_status_framing_err;
+                wire [4:0]            r_status_hang_alert;
+                wire                  r_router_ready;
                 /* verilator lint_on UNUSEDSIGNAL */
 
                 assign status_err[NODE_ID] = |r_status_err;
@@ -237,7 +240,10 @@ module mesh_top #(
                     // Diagnostics
                     .status_fifo_full (r_status_fifo_full),
                     .status_fifo_empty(r_status_fifo_empty),
-                    .status_route_err (r_status_err)
+                    .status_route_err (r_status_err),
+                    .status_framing_err(r_status_framing_err),
+                    .status_hang_alert (r_status_hang_alert),
+                    .router_ready      (r_router_ready)
                 );
 
             end
