@@ -225,7 +225,7 @@ out_local_ready: ~~~~~~~~~~~~~~~~~~~~~~~~~/_____\~~~~~~~~~~~~~~~~~~~~  (Backpres
 Demonstrating an endpoint stalling in `TX_COLLECT` beyond `ENDPOINT_HANG_TIMEOUT` before any flits enter the mesh:
 
 ```text
-Clock Cycle:       1     2     3  ... 502   503   504   505
+Clock Cycle:       1     2     3  ... 502   503   504
 clk:             |~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|
 tx_data_valid:   ______/_____\_______________________  (Endpoint stalls during TX_COLLECT)
 Watchdog Count:     0     1     2 ... 500     0     0  (Trips at timeout threshold)
