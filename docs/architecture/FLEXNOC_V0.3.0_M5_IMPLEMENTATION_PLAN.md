@@ -1,11 +1,11 @@
 # FlexNoC v0.3.0 — M5 RTL Implementation Plan
 ## Network Interface (`flexnoc_ni`) & System-Level Integration (`mesh_ni_top`)
 
-**Document Version:** 1.0.0  
-**Status:** Implementation Plan (Pre-RTL Gate)  
-**Date:** 2026-12-03  
-**Approved Architecture Baseline:** `025605f06a47b22d5a2a56f31c1e82a4c772bea8` (`APPROVED WITH CONDITIONS`)  
-**Target Branch:** `planning/v0.3.0-implementation-readiness`  
+- **Document Version:** 1.0.0
+- **Status:** Implementation Plan (Pre-RTL Gate)
+- **Date:** 2026-12-03
+- **Approved Architecture Baseline:** `025605f06a47b22d5a2a56f31c1e82a4c772bea8` (`APPROVED WITH CONDITIONS`)
+- **Target Branch:** `planning/v0.3.0-implementation-readiness`
 
 ---
 

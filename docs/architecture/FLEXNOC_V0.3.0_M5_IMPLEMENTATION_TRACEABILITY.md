@@ -1,10 +1,10 @@
 # FlexNoC v0.3.0 — M5 Implementation Traceability Matrix
 ## Requirements-to-RTL-to-Verification Mapping (34 Planned Scenarios)
 
-**Document Version:** 1.0.0  
-**Status:** Traceability & Verification Plan (Pre-RTL — No Tests Executed Yet)  
-**Date:** 2026-12-03  
-**Approved Architecture Baseline:** `025605f06a47b22d5a2a56f31c1e82a4c772bea8`  
+- **Document Version:** 1.0.0
+- **Status:** Traceability & Verification Plan (Pre-RTL — No Tests Executed Yet)
+- **Date:** 2026-12-03
+- **Approved Architecture Baseline:** `025605f06a47b22d5a2a56f31c1e82a4c772bea8`
 
 ---
 
