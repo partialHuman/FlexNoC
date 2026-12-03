@@ -1,10 +1,10 @@
 # FlexNoC v0.3.0 — Network Interface (NI) Architecture Specification
 ## Milestone M5: Network Interface Architecture & System-Level Integration
 
-**Document Version:** 1.1.0 (Remediated Architecture)  
+**Document Version:** 1.2.0 (Second Remediation — F-R2-01 through F-R2-06)  
 **Status:** Architecture Specification  
-**Date:** 2026-11-24  
-**Target Milestone:** M5 Architecture Remediation (Resolving F-01 through F-06)  
+**Date:** 2026-12-03  
+**Target Milestone:** M5 Second Architecture Remediation  
 
 ---
 
@@ -14,11 +14,11 @@ The FlexNoC v0.3.0 **Network Interface (NI)** (`flexnoc_ni.sv`) connects high-le
 
 In Milestone M5, the Network Interface fulfills six foundational architectural pillars:
 1. **Transaction Decoupling:** Shields the client endpoint from the low-level 32-bit flit framing format, length encoding arithmetic, and multi-hop router credit protocols.
-2. **Virtual Cut-Through (VCT) Injection (TX):** Accepts transaction commands, formats header flits with canonical source/destination metadata, and streams payload flits in cut-through fashion into the router Local ingress port.
+2. **Store-and-Forward TX Admission & Bounded Injection (TX — Remediating F-R2-01):** Collects and validates all $L \in [1, 16]$ flits of an endpoint transaction in a local 16-flit TX packet buffer before injecting `FLIT_HEAD` into the mesh. Once complete, the NI streams `HEAD -> BODY* -> TAIL` autonomously into the router Local ingress port without further endpoint stall dependency.
 3. **Pipelined Cut-Through Egress Streaming (RX — Remediating F-01):** Decodes arriving packets from the router Local egress port and streams them immediately to the endpoint as flits arrive, using the internal 4-flit RX FIFO strictly as an elastic rate-matching buffer. This guarantees that multi-flit packets up to the maximum 16-flit boundary ($L=16$) stream continuously without deadlock or buffer overflow.
 4. **Independent Full-Duplex Concurrency:** Completely decouples transmit (TX) and receive (RX) data paths, ensuring that backpressure on an outgoing transfer cannot prevent the node from absorbing incoming traffic.
-5. **Decoupled System Readiness Hierarchy (Remediating F-02):** Introduces a latched `system_init_done` signal for reset initialization, a diagnostic `system_quiescent` signal for idle monitoring, and independent per-node `tx_req_ready` handshakes for concurrent multi-node injection.
-6. **Robustness & Anomaly Containment:** Detects canonical framing anomalies (ANOM-01 through ANOM-09), monitors endpoint transaction continuity with an Endpoint Ingress Watchdog (`ENDPOINT_HANG_TIMEOUT`), and cleanly confines faults.
+5. **Decoupled System Readiness Hierarchy (Remediating F-02 & F-R2-03):** Uses M4 `mesh_ready` (preserved), a system-wrapper `system_init_done` latched initialization signal, a system-wrapper `system_quiescent` diagnostic signal, and independent local `tx_req_ready` handshakes for concurrent multi-node injection.
+6. **Robustness & Anomaly Containment:** Detects canonical framing anomalies (ANOM-01 through ANOM-09), isolates endpoint stalls locally via `ENDPOINT_HANG_TIMEOUT` before any mesh reservation is acquired, and never fabricates emergency `FLIT_TAIL` flits.
 
 ```mermaid
 flowchart LR
@@ -29,9 +29,10 @@ flowchart LR
 
     subgraph NI["FlexNoC Network Interface (flexnoc_ni)"]
         subgraph TX_PATH["Transmit (TX) Engine"]
-            TX_CTRL["TX Packetizer & FSM"]
+            TX_CTRL["TX Collector & Injector FSM"]
             TX_WD["Endpoint TX Watchdog"]
-            TX_BUF["TX Injection Buffer (Skid/FIFO)"]
+            TX_PKT_BUF["TX Packet Buffer (Depth=16)"]
+            TX_BUF["TX Skid Buffer (2-Entry)"]
         end
         subgraph RX_PATH["Receive (RX) Engine"]
             RX_FIFO["RX Elastic FIFO (Depth=4)"]
@@ -47,7 +48,8 @@ flowchart LR
 
     APP_TX -->|"tx_req / tx_data"| TX_CTRL
     TX_CTRL <--> TX_WD
-    TX_CTRL --> TX_BUF
+    TX_CTRL --> TX_PKT_BUF
+    TX_PKT_BUF --> TX_BUF
     TX_BUF --> LOC_IN
 
     LOC_OUT --> RX_FIFO
@@ -101,66 +103,76 @@ The `flexnoc_ni` module comprises five internal sub-components:
 
 ---
 
-### 3. Transmit (TX) Architecture & Flow Control
+### 3. Transmit (TX) Architecture, Abort Recovery & Flow Control (Remediating F-R2-01)
 
-#### 3.1 TX State Machine Specification
-The Transmit Engine operates as a 5-state finite state machine:
+#### 3.1 Architectural Evaluation of Abort / Recovery Candidates
+When an endpoint stalls mid-packet, an architectural mechanism is required to prevent permanent wormhole deadlock without silently delivering truncated or fabricated packets. Four candidates were evaluated:
+
+1. **Candidate A — Emergency `FLIT_TAIL` Injection (Prior Design — REJECTED):**
+   - *Mechanism:* Inject a synthesized `FLIT_TAIL` after `ENDPOINT_HANG_TIMEOUT` cycles.
+   - *Rejection Reason:* Canonical `flexnoc_pkg.sv` `FLIT_TAIL` has no abort bit (all four 2-bit `flit_type_e` values are allocated). If the endpoint stalls in `TX_TAIL`, an emergency `FLIT_TAIL` matches `decoded_len` and `pkt_id`, causing the destination NI to accept fabricated payload data as a valid packet (`rx_error = 0`). Stalling earlier trips sticky `status_framing_err` (`ANOM-01`) across intermediate routers.
+2. **Candidate B — 1-Bit `abort` Sideband Propagated Through Mesh (REJECTED):**
+   - *Mechanism:* Add a 33rd `abort` bit to all router FIFOs, crossbars, IPCs, ORCs, and inter-router links.
+   - *Rejection Reason:* Breaks compatibility with the frozen M1–M4 router and mesh RTL (`flexnoc_router.sv`, `mesh_top.sv`), requiring invasive RTL and verification rework across all prior milestones.
+3. **Candidate C — Separate Abort Control Transaction (REJECTED):**
+   - *Mechanism:* Inject an emergency `FLIT_TAIL` followed by a `FLIT_SINGLE` abort packet.
+   - *Rejection Reason:* The destination NI already completes and delivers the truncated packet (`rx_last = 1`, `rx_error = 0`) upon `FLIT_TAIL` arrival before the abort control packet arrives, and intervening packets from other sources can interleave between them.
+4. **Candidate D — Store-and-Forward TX Packet Admission with Local Abort (SELECTED):**
+   - *Mechanism:* The NI collects and validates all $L$ flits of an endpoint transaction in a local 16-flit TX packet buffer (`TX_COLLECT`) **before** injecting `FLIT_HEAD` into the router Local ingress port (`TX_INJECT`).
+   - *Satisfaction of All 9 Recovery Requirements:*
+     - Zero flits enter the mesh until the entire packet (including the real `FLIT_TAIL`) is locally buffered.
+     - If the endpoint stalls after `tx_req` acceptance (before first BODY, mid-BODY, or before final TAIL) and `ENDPOINT_HANG_TIMEOUT` expires, the NI asserts `tx_error = 1`, flushes the local TX packet buffer, and returns to `TX_IDLE`. **No router ORC reservation was ever acquired, no dummy `FLIT_TAIL` is fabricated, and no partial packet can ever reach a destination.**
+     - Once all $L$ flits are buffered, the NI enters `TX_INJECT` and streams `HEAD -> BODY* -> TAIL` into the 2-entry TX skid buffer autonomously, obeying strict ready/valid stability under downstream backpressure (`in_local_ready == 0`) until the real `FLIT_TAIL` is accepted.
+     - 100% compatible with existing M1–M4 `flexnoc_router` and `mesh_top` RTL without modifying any router or mesh signals.
+
+#### 3.2 TX State Machine Specification
+The Transmit Engine operates as a 4-state finite state machine:
 
 ```mermaid
 stateDiagram-v2
     [*] --> TX_IDLE
     
-    TX_IDLE --> TX_SINGLE : tx_req_valid && (len == 1)
-    TX_IDLE --> TX_HEAD   : tx_req_valid && (len > 1)
+    TX_IDLE --> TX_INJECT   : tx_req_fire && (len == 1)
+    TX_IDLE --> TX_COLLECT  : tx_req_fire && (len > 1)
     
-    TX_SINGLE --> TX_IDLE : handshake_fire (1 cycle)
+    TX_COLLECT --> TX_COLLECT : tx_data_fire && (collect_idx < len)
+    TX_COLLECT --> TX_INJECT  : tx_data_fire && (collect_idx == len)
+    TX_COLLECT --> TX_ABORT   : watchdog_timeout
     
-    TX_HEAD --> TX_BODY   : handshake_fire && (len > 2)
-    TX_HEAD --> TX_TAIL   : handshake_fire && (len == 2)
+    TX_ABORT --> TX_IDLE      : local_buf_flushed (tx_error=1)
     
-    TX_BODY --> TX_BODY   : data_fire && (flit_idx < len - 1)
-    TX_BODY --> TX_TAIL   : data_fire && (flit_idx == len - 1)
-    TX_BODY --> TX_ERROR  : watchdog_timeout
-    
-    TX_TAIL --> TX_IDLE   : data_fire (tx_done pulses)
-    TX_TAIL --> TX_ERROR  : watchdog_timeout
-    
-    TX_ERROR --> TX_IDLE  : emergency_tail_dispatched
+    TX_INJECT --> TX_INJECT   : inject_idx < len (or skid not empty)
+    TX_INJECT --> TX_IDLE     : real_tail_accepted_by_router (tx_done=1)
 ```
 
-#### 3.2 State Transitions & Operation
+#### 3.3 State Transitions & Operation
 1. **`TX_IDLE`:**
-   - Awaits `tx_req_valid` from the endpoint.
-   - Evaluates `tx_req_ready = system_init_done && !skid_full`.
-   - Validates length $L \in [1, 16]$ and destination coordinates $(dx < MESH\_WIDTH, dy < MESH\_HEIGHT)$. If invalid, pulses `tx_error = 1` and remains in `TX_IDLE`.
-   - Upon acceptance: latches metadata, formats `FLIT_SINGLE` ($L=1$) or `FLIT_HEAD` ($L \ge 2$), and moves to `TX_SINGLE` or `TX_HEAD`.
-2. **`TX_SINGLE`:**
-   - Injects `FLIT_SINGLE` into the injection stage. Upon handshake fire, pulses `tx_done = 1` and returns to `TX_IDLE`.
-3. **`TX_HEAD`:**
-   - Injects `FLIT_HEAD`. Upon handshake fire: moves to `TX_TAIL` if $L=2$, or `TX_BODY` if $L > 2$. Initializes `flit_idx = 2`.
-4. **`TX_BODY`:**
-   - Asserts `tx_data_ready = !skid_full` to the endpoint.
-   - When the endpoint supplies `tx_data_valid`, formats `FLIT_BODY` with latched $pid$ and payload `tx_data[21:0]`.
-   - Injects into the router. When accepted, increments `flit_idx`. When `flit_idx == L - 1`, transitions to `TX_TAIL`.
-5. **`TX_TAIL`:**
-   - Asserts `tx_data_ready = !skid_full`.
-   - When the endpoint supplies final `tx_data_valid`, formats `FLIT_TAIL` with latched $pid$ and payload.
-   - Upon injection handshake fire: pulses `tx_done = 1` for 1 clock cycle, resets flit counters, and returns to `TX_IDLE`.
+   - Awaits `tx_req_valid` from the endpoint (`tx_req_ready = system_init_done && tx_pkt_buf_empty && !skid_valid`).
+   - Validates $L \in [1, 16]$ and $(dx < MESH\_WIDTH, dy < MESH\_HEIGHT)$. If invalid, pulses `tx_error = 1` and remains in `TX_IDLE`.
+   - Upon acceptance (`tx_req_valid && tx_req_ready`):
+     - If $L == 1$: formats `FLIT_SINGLE` into the TX packet buffer and transitions immediately to `TX_INJECT`.
+     - If $L \ge 2$: formats `FLIT_HEAD` into entry 0 of the TX packet buffer, sets `collect_idx = 2`, and transitions to `TX_COLLECT`.
+2. **`TX_COLLECT`:**
+   - Asserts `tx_data_ready = 1'b1` (buffer has space for up to 16 flits).
+   - Each `tx_data_valid && tx_data_ready` pushes `FLIT_BODY` (`collect_idx < L`) or the real `FLIT_TAIL` (`collect_idx == L`) into the TX packet buffer and resets the watchdog counter.
+   - When `collect_idx == L` is accepted, transitions to `TX_INJECT` (with all $L$ flits guaranteed complete).
+3. **`TX_ABORT`:**
+   - Entered exclusively from `TX_COLLECT` if `tx_data_valid == 0` for `ENDPOINT_HANG_TIMEOUT` consecutive cycles.
+   - Asserts `tx_error = 1` for 1 cycle, synchronously flushes the local TX packet buffer (`buf_count <= 0`), and returns to `TX_IDLE`. Zero flits are injected into the router.
+4. **`TX_INJECT`:**
+   - Autonomously drains all $L$ flits (`HEAD`, `BODY*`, real `TAIL`) from the TX packet buffer through the 2-entry TX skid buffer to `in_local_data/valid/ready`.
+   - Endpoint stalls no longer affect this phase. Under router backpressure (`in_local_ready == 0`), `in_local_valid` and `in_local_data` (including the real `FLIT_TAIL`) remain strictly stable until accepted.
+   - Once the real `FLIT_TAIL` (or `FLIT_SINGLE`) handshakes at `in_local_valid && in_local_ready` (or enters the skid buffer if `tx_done` is defined on router `in_local` handshake—specifically on `in_local_valid && in_local_ready` for the final flit), `tx_done` pulses high for 1 cycle and the FSM returns to `TX_IDLE`.
 
-#### 3.3 Endpoint Ingress Watchdog Timer (Resolving F-03)
-To prevent an uncooperative or stalled endpoint from permanently locking an open wormhole path across the mesh:
-- The NI incorporates an `ENDPOINT_HANG_TIMEOUT` counter (parameterizable, default 500 cycles).
-- The counter increments every clock cycle the NI remains in `TX_BODY` or `TX_TAIL` while the endpoint fails to present payload (`tx_data_valid == 0`).
-- If the endpoint stalls for more than `ENDPOINT_HANG_TIMEOUT` consecutive cycles:
-  1. The NI asserts `tx_error = 1` to the endpoint.
-  2. The NI transitions to `TX_ERROR` and synthesizes an **Emergency FLIT_TAIL** containing an error indicator payload.
-  3. The emergency tail is injected into the router local ingress, safely releasing the locked Output Reservation Controllers (ORCs) in all intermediate routers along the wormhole path.
-  4. The NI resets its flit counters and returns to `TX_IDLE`.
+#### 3.4 Watchdog & Reset Interactions
+- **Endpoint Watchdog (`ENDPOINT_HANG_TIMEOUT = 500`):** Monitors only `TX_COLLECT` while waiting for `tx_data_valid`. Never fires during `TX_INJECT` (downstream router backpressure is handled by ready/valid, not aborted).
+- **Router Watchdog (`HANG_TIMEOUT_CYCLES = 10000`):** Because `TX_INJECT` streams complete packets without endpoint bubbles, router ORCs experience stalls only under genuine downstream network/endpoint backpressure.
+- **Bounded Progress Assumption:** Recovery of an active `TX_INJECT` transfer is bounded provided downstream routers and destination endpoints sink flits in finite time (standard Dally-Seitz consumption assumption). Under permanent downstream backpressure, `TX_INJECT` holds `in_local_valid` stable until `rst_n = 0`.
+- **Reset During `TX_COLLECT` / `TX_ABORT` / `TX_INJECT`:** `rst_n = 0` immediately clears `TX_PKT_BUF`, the 2-entry skid buffer, the watchdog counter, and returns the FSM to `TX_IDLE`.
 
-#### 3.4 Local Injection Completion vs. End-to-End Acknowledgment (Resolving F-04)
-- **`tx_done` Scope:** The `tx_done` signal pulses for exactly 1 clock cycle when the packet's `FLIT_TAIL` (or `FLIT_SINGLE`) successfully handshakes across `in_local_data/valid/ready` into the router.
-- **Contract Boundary:** `tx_done` strictly certifies **local injection handoff completion**. It informs the endpoint that the NI transmit engine has returned to `TX_IDLE` and is prepared to accept another transaction.
-- **End-to-End Completion:** FlexNoC is a connectionless datagram fabric. If the application core requires confirmation of remote endpoint reception, the destination endpoint must generate an application-level response packet back to the source.
+#### 3.5 Local Injection Completion vs. End-to-End Acknowledgment (Resolving F-04)
+- **`tx_done` Scope:** Pulses for 1 clock cycle strictly when the packet's real `FLIT_TAIL` (or `FLIT_SINGLE`) handshakes at `in_local_valid && in_local_ready`. Mutually exclusive with `tx_error`.
+- **End-to-End Completion:** FlexNoC is a connectionless datagram fabric; end-to-end confirmation requires an application-level response packet from the destination endpoint correlated via `tx_pkt_id`.
 
 ---
 

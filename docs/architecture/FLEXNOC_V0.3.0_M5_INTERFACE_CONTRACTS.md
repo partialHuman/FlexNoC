@@ -1,10 +1,10 @@
 # FlexNoC v0.3.0 — Network Interface Interface Contracts
 ## Milestone M5: Endpoint & Router Port Interface Specifications
 
-**Document Version:** 1.1.0 (Remediated Contracts)  
+**Document Version:** 1.2.0 (Second Remediation — F-R2-01 through F-R2-06)  
 **Status:** Interface Contract Specification  
-**Date:** 2026-11-24  
-**Target Milestone:** M5 Architecture Remediation (Resolving F-01 through F-06)  
+**Date:** 2026-12-03  
+**Target Milestone:** M5 Second Architecture Remediation  
 
 ---
 
@@ -87,8 +87,8 @@ flowchart LR
 | `tx_data_valid` | `input` | 1 | **Payload Valid:** Endpoint presents subsequent body/tail payload word |
 | `tx_data_ready` | `output` | 1 | **Payload Ready:** NI is ready to ingest payload word |
 | `tx_data` | `input` | `22` | Payload slice for `FLIT_BODY` or `FLIT_TAIL` (`[21:0]`) |
-| `tx_done` | `output` | 1 | **Local Injection Token (F-04):** Pulses high for 1 cycle when tail flit handshakes into router local ingress. (Does NOT certify remote destination delivery). |
-| `tx_error` | `output` | 1 | **TX Error Flag:** Pulses high if request is rejected (invalid length, out-of-bounds destination) or if endpoint watchdog expires (F-03). |
+| `tx_done` | `output` | 1 | **Local Injection Token (F-04):** Pulses high for 1 cycle when the real `FLIT_TAIL` (or `FLIT_SINGLE`) handshakes into router local ingress (`in_local_valid && in_local_ready`). Mutually exclusive with `tx_error`. (Does NOT certify remote destination delivery). |
+| `tx_error` | `output` | 1 | **TX Error Flag:** Pulses high for 1 cycle if request is rejected (invalid length, out-of-bounds destination) or if endpoint watchdog expires during `TX_COLLECT` (F-R2-01). |
 
 ---
 
@@ -211,18 +211,17 @@ RX FIFO Count:      0     1     2     3     4     4     3     2     1     (Fills
 out_local_ready: ~~~~~~~~~~~~~~~~~~~~~~~~~/_____\~~~~~~~~~~~~~~~~~~~~  (Backpressures router at count=4)
 ```
 
-#### 5.3 Endpoint TX Watchdog Expiry & Emergency Tail (Resolving F-03)
-Demonstrating an endpoint stalling mid-packet beyond `ENDPOINT_HANG_TIMEOUT`:
+#### 5.3 Endpoint TX Watchdog Expiry & Local Abort (Resolving F-R2-01)
+Demonstrating an endpoint stalling in `TX_COLLECT` beyond `ENDPOINT_HANG_TIMEOUT` before any flits enter the mesh:
 
 ```text
 Clock Cycle:       1     2     3  ... 502   503   504   505
 clk:             |~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|~|_|
-tx_data_valid:   ______/_____\_______________________________  (Endpoint stalls indefinitely)
-Watchdog Count:     0     1     2 ... 500   500     0     0     (Trips at timeout threshold)
-tx_error:        _______________________/~~~~~\______________  (Alerts endpoint)
-in_local_valid:  _______________________/~~~~~\______________  (Injects Emergency TAIL)
-in_local_data:   =======================[EMERG_TAIL]=========  (Safely unlocks mesh ORC!)
-TX FSM State:    ===== [TX_BODY] ====== [TX_ERROR] = [IDLE] =
+tx_data_valid:   ______/_____\_______________________  (Endpoint stalls during TX_COLLECT)
+Watchdog Count:     0     1     2 ... 500     0     0  (Trips at timeout threshold)
+tx_error:        _______________________/~~~~~\______  (Alerts endpoint for 1 cycle)
+in_local_valid:  ____________________________________  (Zero flits ever injected into router!)
+TX FSM State:    ===== [TX_COLLECT] === [ABORT][IDLE]
 ```
 
 ---
