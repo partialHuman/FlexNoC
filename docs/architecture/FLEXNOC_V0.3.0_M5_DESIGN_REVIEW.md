@@ -1,150 +1,125 @@
 # FlexNoC v0.3.0 — Network Interface Design Review & Consistency Audit
 ## Milestone M5: Architectural Tradeoffs, Resource Modeling & Cross-Milestone Consistency
 
-**Document Version:** 1.1.0 (Remediated Design Review)  
+**Document Version:** 1.2.0 (Second Remediation — F-R2-01 through F-R2-06)  
 **Status:** Design Review & Remediation Audit  
-**Date:** 2026-11-24  
-**Target Milestone:** M5 Architecture Remediation (Resolving F-01 through F-06)  
+**Date:** 2026-12-03  
+**Target Milestone:** M5 Second Architecture Remediation  
 
 ---
 
 ### 1. Executive Summary & Remediation Objectives
 
-This document provides the formal architectural tradeoff review, cycle-level timing validation, and cross-milestone consistency audit for the remediated **FlexNoC v0.3.0 Network Interface (`flexnoc_ni`)**.
+This document provides the architectural tradeoff analysis, cycle-level timing derivation, analytical resource accounting, and cross-milestone consistency audit for the remediated **FlexNoC v0.3.0 Network Interface (`flexnoc_ni`)**, resolving all six findings from the second independent review (`F-R2-01` through `F-R2-06`):
 
-The remediation comprehensively addresses all six findings from the independent review:
-1. **F-01 (Cut-Through Egress Streaming):** Replaces store-and-forward reassembly with pipelined cut-through streaming, proving architecturally that an $L=16$ packet flows through a 4-flit RX FIFO with zero deadlock.
-2. **F-02 (Tri-Tier Readiness Hierarchy):** Disentangles system initialization (`system_init_done`) from real-time network quiescence (`system_quiescent`), ensuring that active traffic on one node cannot block concurrent injection on another.
-3. **F-03 (Endpoint Ingress Watchdog):** Specifies `ENDPOINT_HANG_TIMEOUT` to detect uncooperative endpoint stalls and inject an emergency tail to release locked router channels.
-4. **F-04 (`tx_done` Injection Scope):** Clarifies that `tx_done` represents local router handoff completion, not end-to-end receipt.
-5. **F-05 (TX Skid Buffer Selection):** Adopts a 1-stage registered skid buffer on injection to avoid cascading two Depth=4 FIFOs in series with the router's local FIFO.
-6. **F-06 (32-Bit Word Adaptation):** Maps standard 32-bit words into canonical 10-bit HEAD and 22-bit BODY/TAIL flits without altering wire framing.
+1. **F-R2-01 (Store-and-Forward TX Admission & Local Abort):** Replaces unsafe emergency `FLIT_TAIL` injection with a 16-flit TX packet admission buffer (`TX_COLLECT` $\to$ `TX_INJECT`). Incomplete endpoint transactions abort locally (`TX_ABORT`, `tx_error = 1`) with **zero flits** ever entering the mesh.
+2. **F-R2-02 (`FLIT_SINGLE` 14-Bit Symmetry):** Widens `tx_head_payload` and `rx_head_payload` to 14 bits (`[13:0]`), preserving all 14 bits of `SINGLE_PAYLOAD_WIDTH` while zero-padding bits `[13:10]` on multi-flit `FLIT_HEAD`.
+3. **F-R2-03 (Readiness Ownership & `!skid_valid`):** Assigns `system_init_done` and `system_quiescent` exclusively to the system wrapper (`mesh_ni_top`), and includes `!skid_valid` in `ni_ready[n]` and `tx_req_ready[n]`.
+4. **F-R2-04 (2-Entry Registered TX Skid Buffer):** Replaces the 1-entry skid buffer with a 2-entry registered skid buffer (`68` FFs analytical), achieving 1 flit/cycle sustained throughput with zero combinational `in_local_ready` path.
+5. **F-R2-05 (RX FIFO Simultaneous Push/Pop Occupancy):** Aligns steady-state RX `input_fifo` occupancy diagrams (`fifo_count = 1` on `2'b11`) with `rtl/fifo/input_fifo.sv`.
+6. **F-R2-06 (Resource Accounting Correction):** Corrects `input_fifo` (`DEPTH=4`) FF count to `135` FFs (`128` data + `7` pointer/count FFs) and accounts for the 2-entry skid buffer and 16-flit TX packet buffer as analytical estimates.
 
 ---
 
 ### 2. Architectural Tradeoffs & Remediation Decisions
 
-#### 2.1 Egress Reassembly: Cut-Through Streaming vs. Store-and-Forward (Resolving F-01)
-- **Store-and-Forward Reassembly (REJECTED):**
-  - Requires the NI to buffer all $L$ flits before presenting data to the endpoint.
-  - To support $L=16$, the RX FIFO would require $D \ge 16$ ($16 \times 32 = 512$ bits of storage per NI).
-  - With $D=4$, receiving $L > 4$ causes premature FIFO saturation, backpressuring the router before `FLIT_TAIL` can arrive, resulting in **permanent structural deadlock**.
-- **Pipelined Cut-Through Streaming (SELECTED & MANDATED):**
-  - As soon as `FLIT_HEAD` reaches the head of the 4-flit RX FIFO, `rx_rsp_valid` asserts to the endpoint in the same cycle.
-  - Subsequent `FLIT_BODY` flits stream to the endpoint via `rx_data_valid && rx_data_ready` as they arrive from the network.
-  - The 4-flit FIFO functions strictly as an elastic rate-matching buffer. Peak FIFO occupancy remains $\le 1$ during normal transfers, completely eliminating buffer-induced deadlocks for all packet lengths $1 \le L \le 16$.
+#### 2.1 TX Admission & Abort Recovery: Store-and-Forward TX vs. Emergency `FLIT_TAIL` (F-R2-01)
+- **Emergency `FLIT_TAIL` under VCT TX (REJECTED):** Canonical `flexnoc_pkg.sv` `FLIT_TAIL` has no abort bit. Injecting an emergency `FLIT_TAIL` after an endpoint stall in `TX_TAIL` produces a framing-valid packet that the destination NI accepts as valid (`rx_error = 0`), silently fabricating payload.
+- **1-Bit `abort` Sideband in Router/Mesh (REJECTED):** Requires modifying frozen M1–M4 RTL (`input_fifo`, `crossbar_switch`, `ingress_port_controller`, `flexnoc_router`, `mesh_top`).
+- **Store-and-Forward TX Admission + Local Abort (SELECTED):**
+  - The NI buffers all $L$ flits in `TX_PKT_BUF` (`TX_COLLECT`) before injecting `FLIT_HEAD` (`TX_INJECT`).
+  - Endpoint stalls during `TX_COLLECT` trigger `TX_ABORT` after `ENDPOINT_HANG_TIMEOUT = 500` cycles, flushing `TX_PKT_BUF` locally and asserting `tx_error = 1` with **zero mesh reservations acquired**.
+  - Once in `TX_INJECT`, the NI streams the complete, verified packet autonomously; `in_local_valid` and `in_local_data` (including the real `FLIT_TAIL`) obey strict ready/valid stability under downstream backpressure.
 
----
+#### 2.2 Egress Reassembly: Cut-Through RX Streaming (Preserved from F-01)
+- Because `TX_INJECT` only injects complete, well-formed packets, the RX path continues to use **Pipelined Cut-Through Streaming** (`RX_DELIVER_HEAD` $\to$ `RX_STREAM_BODY` $\to$ `RX_STREAM_TAIL`) with a 4-flit `input_fifo.sv` elastic buffer.
 
-#### 2.2 System Readiness: Tri-Tier Hierarchy vs. Single Conjunction (Resolving F-02)
-- **Single Conjunction Model (REJECTED):**
-  - Defined $\text{system\_ready} = \text{mesh\_ready} \land (\bigwedge \text{ni\_idle})$.
-  - Active traffic on any single node dropped `system_ready` globally, falsely stalling concurrent multi-node injection.
-- **Tri-Tier Readiness Model (SELECTED & MANDATED):**
-  - **Tier 1 (`mesh_ready`):** Unmodified M4 router reset aggregation signal.
-  - **Tier 2 (`system_init_done`):** Latched reset-completion indicator. Asserts once post-reset when all routers and NIs complete initialization; **remains asserted continuously throughout active runtime**.
-  - **Tier 3 (Local Admission `tx_req_ready[n]`):** Evaluated locally as $\text{system\_init\_done} \land (\text{tx\_state}[n] == \text{IDLE}) \land !\text{skid\_full}[n]$. Allows multiple nodes to inject simultaneously.
-  - **Diagnostic Quiescence (`system_quiescent`):** Real-time monitoring signal indicating zero active traffic across the network. Never used for traffic admission.
-
----
-
-#### 2.3 Injection Buffering: 1-Stage Skid Buffer vs. Depth-4 FIFO (Resolving F-05)
-- The router Local ingress port already instantiates a Depth=4 FIFO (`u_fifo_local`).
-- Adding a Depth=4 FIFO inside the NI places two full FIFOs in series, adding an unnecessary clock cycle of latency and wasting $\approx 134$ flip-flops per NI.
-- **Selected Architecture:** A lightweight 1-stage registered skid buffer. It provides 100% register isolation for timing closure and cut-through forwarding with zero added cycle delay when the router is ready.
+#### 2.3 TX Injection Buffering: 2-Entry Registered Skid Buffer (F-R2-04)
+- A 1-entry skid without combinational bypass halves throughput; with bypass it creates a combinational `in_local_ready -> tx_inject_ready` path.
+- **Selected:** A **2-entry registered skid buffer** (`wr_ptr` 1 FF, `rd_ptr` 1 FF, `skid_count` 2 FFs, 2 × 32-bit registers). Simultaneous push and pop keeps `skid_count = 1`, delivering 1 flit/cycle with zero combinational ready loops.
 
 ---
 
 ### 3. Detailed Cycle-Level Analysis of Critical Scenarios
 
-#### Scenario 1: 16-Flit Packet Arriving with Continuous Endpoint Readiness
-- **Initial State:** RX FIFO empty ($count = 0$). Endpoint asserts `rx_rsp_ready = 1`, `rx_data_ready = 1`.
-- **Cycle 1:** Router ejects `FLIT_HEAD` (`out_local_valid = 1`). `FLIT_HEAD` enters RX FIFO ($count = 1$).
-- **Cycle 2:** FWFT presents `FLIT_HEAD` at FIFO output. NI asserts `rx_rsp_valid = 1`. Handshake fires immediately (`rx_rsp_valid && rx_rsp_ready`). Flit is popped ($count = 0$). Concurrently, router ejects `FLIT_BODY_1` ($count = 1$).
-- **Cycles 3 to 16:** In each cycle $k$, `FLIT_BODY_{k-1}` is handshaken by the endpoint (`rx_data_valid && rx_data_ready`) and popped from the FIFO, while the router ejects the next body flit into the FIFO.
-- **Cycle 17:** `FLIT_TAIL` arrives, handshakes with `rx_last = 1`, and pops. FIFO occupancy returns to 0.
-- **Verification:** Peak FIFO occupancy throughout the entire 16-flit transfer is **1 flit**. Deadlock is structurally impossible.
+#### Scenario 1: 16-Flit Packet RX Streaming (Endpoint Continuously Ready — F-R2-05)
+- **Cycle 1:** `FLIT_HEAD` pushed into RX `input_fifo.sv` (`fifo_count` becomes `1`).
+- **Cycles 2–16:** Simultaneous pop of $F_{k-1}$ (`rx_rsp_fire` on Cycle 2, `rx_data_fire` on Cycles 3–16) and push of $F_k$ (`2'b11` in `input_fifo.sv`). `fifo_count` remains **`1`** throughout steady-state streaming (`0, 1, 1, ..., 1, 0`).
+- **Cycle 17:** `FLIT_TAIL` popped with `rx_last = 1` and no push (`fifo_count` becomes `0`). Deadlock is structurally impossible.
+
+#### Scenario 2: 16-Flit Packet RX with Endpoint Stalls
+- Endpoint stalls (`rx_data_ready = 0`) for 4 cycles $\to$ `input_fifo` fills `1 -> 2 -> 3 -> 4` $\to$ `full = 1` drives `out_local_ready = 0` to router $\to$ upstream wormhole freezes without loss $\to$ endpoint resumes $\to$ FIFO drains cleanly.
+
+#### Scenario 3: Endpoint Stall During `TX_COLLECT` & Local `TX_ABORT` (F-R2-01)
+- Endpoint accepts `tx_req` and sends `BODY_1`, then stalls (`tx_data_valid = 0`) for `ENDPOINT_HANG_TIMEOUT = 500` cycles (even if `in_local_ready == 0`).
+- Cycle 503: Watchdog trips $\to$ `TX_ABORT` flushes `TX_PKT_BUF`, pulses `tx_error = 1`, returns to `TX_IDLE` on Cycle 504. **Zero flits entered the router; zero ORCs locked; zero fabricated `FLIT_TAIL`.**
+
+#### Scenario 4: Real `FLIT_TAIL` Under Downstream Backpressure
+- Packet in `TX_INJECT` reaches real `FLIT_TAIL`. Router deasserts `in_local_ready = 0`.
+- NI holds `in_local_valid = 1` and `in_local_data = FLIT_TAIL` strictly stable until `in_local_ready == 1`. `tx_done` pulses for 1 cycle only upon `in_local_valid && in_local_ready`.
+
+#### Scenario 5: Zero-Load End-to-End Latency Derivation (Store-and-Forward TX + Cut-Through RX)
+Under Store-and-Forward TX Admission and Cut-Through RX Streaming:
+- **TX Collection (`TX_COLLECT`):** $L$ cycles to accept `tx_req` and all $L-1$ `tx_data` flits into `TX_PKT_BUF`.
+- **TX Skid + Router Ingress:** $1$ cycle (skid enqueue) $+ 1$ cycle (router `u_fifo_local` / IPC).
+- **Mesh Traversal:** $H$ cycles ($1$ cycle per inter-router hop).
+- **Router Egress + RX FIFO:** $1$ cycle (router egress into RX `input_fifo` FWFT).
+- **RX Header & Remaining Flits:** $1$ cycle (`rx_rsp_fire`) $+ (L - 1)$ cycles (`rx_data_fire` for remaining flits).
+- **Total Zero-Load Latency:**
+  $$\text{Latency}_{\text{total}}(H, L) = H + 2L + 3 \quad \text{clock cycles}$$
+  *(Note: The $+L$ term relative to unbuffered VCT reflects the Store-and-Forward TX packet collection stage required for deadlock-free local abort.)*
 
 ---
 
-#### Scenario 2: 16-Flit Packet Arriving with Endpoint Stalling
-- **Cycle 1–3:** Flits 1 and 2 stream cleanly. FIFO occupancy is 0.
-- **Cycle 4:** Endpoint stalls (`rx_data_ready = 0`) after receiving flit 2.
-- **Cycles 5–8:** Router continues ejecting flits 3, 4, 5, 6 into the RX FIFO. Occupancy rises: $count = 1 \to 2 \to 3 \to 4$.
-- **Cycle 8 (Full Buffer):** At $count = 4$, RX FIFO asserts `full = 1`. NI deasserts `out_local_ready = 0` to the router.
-- **Cycles 9–12:** Router local egress holds flit 7 static (`valid && !ready`). Wormhole backpressure holds flits 8–16 across upstream router buffers and inter-router links. Zero flits are dropped.
-- **Cycle 13:** Endpoint clears stall (`rx_data_ready = 1`). NI handshakes flit 3 and pops from FIFO. Occupancy drops to 3.
-- **Cycle 14:** `out_local_ready` returns to 1'b1. Router local egress injects flit 7 into FIFO.
-- **Cycles 15–24:** Remaining flits drain in cut-through streaming fashion until `FLIT_TAIL` fires with `rx_last = 1`.
-- **Verification:** The 4-flit elastic FIFO absorbs transient endpoint stalls and propagates backpressure safely without buffer overflow or loss.
+### 4. Analytical Resource Estimation (Corrected — F-R2-06)
+
+> [!NOTE]
+> All resource figures below are **analytical engineering estimates** derived from register widths. They are **not** measured Yosys, FPGA, or ASIC synthesis PPA results.
+
+#### 4.1 Per-NI Register Breakdown (`flexnoc_ni`)
+1. **RX Elastic `input_fifo.sv` (`DEPTH = 4`, `DATA_WIDTH = 32`):**
+   - Data storage: $4 \times 32 = 128\text{ FFs}$
+   - `wr_ptr` (`ADDR_WIDTH = 2`): $2\text{ FFs}$
+   - `rd_ptr` (`ADDR_WIDTH = 2`): $2\text{ FFs}$
+   - `fifo_count` (`COUNT_WIDTH = 3`): $3\text{ FFs}$
+   - **RX FIFO Subtotal:** **135 FFs** (corrected from 134 FFs).
+2. **TX 2-Entry Registered Skid Buffer (`DEPTH = 2`, `DATA_WIDTH = 32`):**
+   - Data storage: $2 \times 32 = 64\text{ FFs}$
+   - Control (`wr_ptr` 1 + `rd_ptr` 1 + `skid_count` 2): $4\text{ FFs}$
+   - **TX Skid Subtotal:** **68 FFs**.
+3. **TX Packet Admission Buffer (`DEPTH = 16`, `DATA_WIDTH = 32`):**
+   - Data storage: $16 \times 32 = 512\text{ FFs}$ (or `0 FFs` if mapped to FPGA LUTRAM/distributed RAM)
+   - Control (`wr_ptr` 4 + `rd_ptr` 4 + `buf_count` 5): $13\text{ FFs}$
+   - **TX Packet Buffer Subtotal:** **525 FFs** (register-based) / **13 FFs** (LUTRAM-based).
+4. **TX FSM, Metadata & Watchdog:**
+   - TX FSM (`3`) + metadata (`dx` 2, `dy` 2, `pid` 8, `len` 5, `idx` 5 = `22`) + `tx_done`/`tx_error` (`2`) + watchdog (`9`) = **36 FFs**.
+5. **RX FSM & Metadata:**
+   - RX FSM (`3`) + metadata (`sx` 2, `sy` 2, `pid` 8, `len` 5, `idx` 5 = `22`) + `rx_error`/`status_framing_err` (`5`) = **30 FFs**.
+
+#### 4.2 System-Level Analytical Projections
+
+| Configuration | NI Count | Estimated FFs (All-FF TX Buf) | Estimated FFs (LUTRAM TX Buf) | Estimated LUTs |
+|---|:---:|:---:|:---:|:---:|
+| **Single NI (`flexnoc_ni`)** | 1 | 794 FFs | 282 FFs | ~240 LUTs |
+| **2×2 Mesh System** | 4 | 3,176 FFs | 1,128 FFs | ~960 LUTs |
+| **4×4 Mesh System** | 16 | 12,704 FFs | 4,512 FFs | ~3,840 LUTs |
 
 ---
 
-#### Scenario 3: Multiple NIs Transmitting Concurrently
-- **Configuration:** Node 0 $(0,0)$ sends to Node 3 $(1,1)$; Node 2 $(0,1)$ sends to Node 1 $(1,0)$ simultaneously.
-- **Precondition:** `system_init_done = 1`.
-- **Cycle 1:**
-  - Endpoint 0 asserts `tx_req_valid(dest=3)`. NI 0 has `tx_req_ready = 1`. Handshake fires!
-  - Endpoint 2 asserts `tx_req_valid(dest=1)`. NI 2 has `tx_req_ready = 1`. Handshake fires!
-- **Cycle 2:**
-  - Both NI 0 and NI 2 format `FLIT_HEAD` and inject into their respective local routers.
-  - Node 0 transmits along row 0 (East) $\to$ column 1 (South).
-  - Node 2 transmits along column 0 (North) $\to$ row 0 (East).
-- **Concurrency Verification:** Neither NI deasserts `system_init_done`. Both transactions progress concurrently through the mesh fabric according to standard dimension-order XY routing and round-robin crossbar arbitration.
+### 5. Cross-Milestone Consistency Confirmation
 
----
-
-#### Scenario 4: Full-Duplex Simultaneous TX and RX on Same Node
-- **Configuration:** Node 0 transmits an outgoing packet to Node 3, while simultaneously absorbing an incoming packet from Node 2.
-- **Cycle 1–10:**
-  - TX engine streams flits into `in_local_data/valid/ready`.
-  - RX engine independently sinks flits from `out_local_data/valid/ready` and streams them to the endpoint via `rx_data_valid/ready`.
-- **Verification:** Neither state machine shares registers or handshakes. Network backpressure on the outgoing TX link does not impede incoming RX ejection.
-
----
-
-#### Scenario 5: Endpoint TX Stall & Watchdog Expiry
-- **Cycle 1:** Endpoint initiates $L=4$ packet. `FLIT_HEAD` is injected into router. Router ORC locks East output.
-- **Cycle 2:** Endpoint stalls (`tx_data_valid = 0`) before supplying BODY 1.
-- **Cycles 3–502:** Endpoint fails to present data. NI watchdog counter increments to `ENDPOINT_HANG_TIMEOUT = 500`.
-- **Cycle 503:** Watchdog trips! NI asserts `tx_error = 1` to endpoint and transitions to `TX_ERROR`.
-- **Cycle 504:** NI injects **Emergency FLIT_TAIL** with error payload into router local ingress.
-- **Cycle 505:** Router local ingress consumes emergency tail flit. Output Reservation Controller (ORC) detects `FLIT_TAIL`, unlocks East egress, and advances round-robin arbiter pointer.
-- **Verification:** Channel lock is cleanly dissolved; other requesters are freed; network lockup is prevented.
-
----
-
-### 6. Analytical Resource Estimation (Updated)
-
-With the adoption of the 1-stage TX skid buffer and 4-flit RX FIFO:
-- **Per-NI Sequential Logic:**
-  - RX Input FIFO ($4 \times 32$ bits): 128 data FFs + 6 pointer FFs $= 134$ FFs.
-  - TX Skid Buffer (1-stage 32-bit register + valid bit): 33 FFs.
-  - TX FSM + Metadata Registers: $\approx 28$ FFs.
-  - RX FSM + Metadata Registers: $\approx 28$ FFs.
-  - Watchdog Counter (9-bit counter for 500 cycles): 9 FFs.
-  - **Total Flip-Flops per NI:** $\approx \mathbf{232\text{ FFs}}$ (a 27% reduction from the prior 318 FFs by eliminating the redundant TX FIFO).
-- **Per-NI Combinational Logic:** $\approx \mathbf{210\text{ LUTs}}$.
-- **System-Level Footprint:**
-  - **2×2 Mesh System (4 NIs):** $\approx 928$ FFs, $\approx 840$ LUTs.
-  - **4×4 Mesh System (16 NIs):** $\approx 3,712$ FFs, $\approx 3,360$ LUTs.
-
----
-
-### 7. Cross-Milestone Consistency Confirmation
-
-| Milestone | Approved Principle | Remediated M5 Architecture Alignment | Status |
+| Milestone | Approved Principle | Remediated M5 Alignment | Status |
 |---|---|---|:---:|
-| **M0** | Latency-insensitive ready/valid handshakes; forward progress. | Strictly preserved on both endpoint and router boundaries. | **COMPLIANT** |
-| **M1** | 32-bit flits, canonical framing, wire length $L-1$. | Uses `flexnoc_pkg.sv` definitions without modification. | **COMPLIANT** |
-| **M2** | ORC locks on HEAD, streams on BODY, unlocks on TAIL. | Emergency tail ensures ORC unlock even on endpoint stall. | **COMPLIANT** |
-| **M3** | IPC routes XY order; detects ANOM-01 to ANOM-09. | NI generates well-formed packets matching IPC rules. | **COMPLIANT** |
-| **M4** | 2D mesh grid; `mesh_ready` reset aggregation. | `mesh_ready` preserved 100% untouched as Tier 1 readiness. | **COMPLIANT** |
+| **M0** | Latency-insensitive ready/valid handshakes. | Strictly preserved on endpoint, skid, and router ports. | **COMPLIANT** |
+| **M1** | 32-bit flits, canonical framing, `SINGLE_PAYLOAD_WIDTH = 14`. | Full 14-bit `FLIT_SINGLE` symmetry; zero stolen bits. | **COMPLIANT** |
+| **M2** | ORC locks on `FLIT_HEAD`, unlocks on real `FLIT_TAIL`. | Only complete packets with real `FLIT_TAIL` enter mesh. | **COMPLIANT** |
+| **M3** | IPC routes XY; detects ANOM-01..09. | Zero artificial `ANOM-01` triggered by NI timeouts. | **COMPLIANT** |
+| **M4** | `mesh_ready` reset aggregation untouched. | Preserved as Tier 1; `system_init_done` & `system_quiescent` in `mesh_ni_top`. | **COMPLIANT** |
 
 ---
 
-### 8. Final Recommendation
+### 6. Final Recommendation
 
-### **RECOMMENDATION: READY FOR SECOND INDEPENDENT ARCHITECTURE REVIEW**
+### **RECOMMENDATION: READY FOR THIRD INDEPENDENT M5 ARCHITECTURE REVIEW**
 
-All six findings from the initial independent review (F-01 through F-06) have been resolved. The cut-through receive architecture is mathematically proven deadlock-free, the readiness hierarchy enables full multi-node concurrency, and the interface contracts are unambiguous.
+All findings from the second independent review (`F-R2-01` through `F-R2-06`) have been resolved with internally consistent specifications, cycle-level derivations, and a 30-scenario verification plan.
