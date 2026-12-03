@@ -216,11 +216,11 @@ stateDiagram-v2
    - If `FLIT_SINGLE`: Latches source $(sx, sy)$, $pid$, single payload. Moves to `RX_DELIVER_SINGLE`.
    - If `FLIT_HEAD`: Extracts $(sx, sy)$, $pid$, decodes $L = decode\_pkt\_len(len\_enc)$, latches `head_payload[9:0]`. Sets `flit_idx = 2`. Moves to `RX_DELIVER_HEAD`.
    - If `FLIT_BODY` or `FLIT_TAIL`: Flags ANOM-04 (Orphan Body) or ANOM-05 (Orphan Tail). Moves to `RX_ERROR`.
-2. **`RX_DELIVER_SINGLE`:**
-   - Asserts `rx_rsp_valid = 1`, `rx_len = 1`, `rx_last = 1`.
-   - When endpoint accepts (`rx_rsp_ready == 1`), returns to `RX_IDLE`.
+2. **`RX_DELIVER_SINGLE` (Resolving F-R2-02):**
+   - Asserts `rx_rsp_valid = 1`, `rx_len = 1`, `rx_last = 1`, and `rx_head_payload[13:0] = flit[13:0]` (preserving all 14 bits of `SINGLE_PAYLOAD_WIDTH` defined in `flexnoc_pkg.sv`).
+   - When endpoint accepts (`rx_rsp_ready == 1`), pops `FLIT_SINGLE` from RX FIFO and returns to `RX_IDLE`.
 3. **`RX_DELIVER_HEAD`:**
-   - Asserts `rx_rsp_valid = 1` with packet metadata (`rx_src_x`, `rx_src_y`, `rx_pkt_id`, `rx_len`, `rx_head_payload`).
+   - Asserts `rx_rsp_valid = 1` with packet metadata (`rx_src_x`, `rx_src_y`, `rx_pkt_id`, `rx_len`, `rx_head_payload = {4'b0000, flit[9:0]}`).
    - When the endpoint handshakes (`rx_rsp_ready == 1`):
      - If $L == 2$: Transitions to `RX_STREAM_TAIL`.
      - If $L > 2$: Transitions to `RX_STREAM_BODY`.
@@ -280,36 +280,47 @@ flowchart TD
     end
 ```
 
-1. **`mesh_ready` (Tier 1 — Unchanged M4 Contract):**
+1. **`mesh_ready` (Tier 1 — Unchanged M4 Contract, Owned by `mesh_top`):**
    $$\text{mesh\_ready} = \text{rst\_n} \land \left( \bigwedge_{n=0}^{M \times N - 1} \text{router\_ready}[n] \right)$$
    Guarantees that all routers in the 2D grid have exited reset, emptied their buffers, and unlocked their crossbars.
-2. **`system_init_done` (Tier 2 — Latched System Initialization):**
+2. **`ni_ready[n]` (Local NI Idle/Init Status, Owned by `flexnoc_ni[n]`):**
+   $$\text{ni\_ready}[n] = \text{rst\_n} \land (\text{tx\_state}[n] == \text{TX\_IDLE}) \land (\text{rx\_state}[n] == \text{RX\_IDLE}) \land \text{tx\_pkt\_buf\_empty}[n] \land !\text{skid\_valid}[n] \land \text{rx\_fifo\_empty}[n]$$
+3. **`system_init_done` (Tier 2 — Latched System Initialization, Owned by System Wrapper `mesh_ni_top`):**
    - Evaluated as:
-     $$\text{system\_init\_done\_next} = \text{rst\_n} \land \left( \text{system\_init\_done} \lor (\text{mesh\_ready} \land \bigwedge_{n=0}^{M \times N - 1} \text{ni\_init\_ready}[n]) \right)$$
-     Where $\text{ni\_init\_ready}[n] = (\text{tx\_state} == \text{TX\_IDLE}) \land (\text{rx\_state} == \text{RX\_IDLE}) \land \text{tx\_empty} \land \text{rx\_empty}$.
+     $$\text{system\_init\_done\_next} = \text{rst\_n} \land \left( \text{system\_init\_done} \lor (\text{mesh\_ready} \land \bigwedge_{n=0}^{M \times N - 1} \text{ni\_ready}[n]) \right)$$
    - **Crucial Behavior:** Once asserted after reset, `system_init_done` **remains strictly asserted during normal active packet traffic**. It deasserts only when a hardware reset (`rst_n = 0`) occurs.
-3. **Local Admission Readiness (`tx_req_ready[n]` — Tier 3):**
-   - Each individual endpoint admits traffic based on its local NI readiness:
-     $$\text{tx\_req\_ready}[n] = \text{system\_init\_done} \land (\text{tx\_state}[n] == \text{TX\_IDLE}) \land !\text{skid\_full}[n]$$
+4. **Local Admission Readiness (`tx_req_ready[n]` — Tier 3, Owned by `flexnoc_ni[n]`):**
+   - Each individual endpoint admits traffic based solely on its local NI readiness:
+     $$\text{tx\_req\_ready}[n] = \text{system\_init\_done} \land (\text{tx\_state}[n] == \text{TX\_IDLE}) \land \text{tx\_pkt\_buf\_empty}[n] \land !\text{skid\_valid}[n]$$
    - Node 0 transmitting a packet has **zero impact** on Node 1's `tx_req_ready`. Multiple nodes can initiate transactions simultaneously in the same clock cycle.
-4. **`system_quiescent` (Diagnostic Status Only):**
-   - A real-time diagnostic output indicating whether the entire network is currently 100% idle:
-     $$\text{system\_quiescent} = \text{mesh\_ready} \land \left( \bigwedge_{n=0}^{M \times N - 1} (\text{tx\_state}[n] == \text{TX\_IDLE} \land \text{rx\_state}[n] == \text{RX\_IDLE} \land \text{all\_fifos\_empty}) \right)$$
-   - Intended for power-down management, clock gating, and testbench completion detection. It is never used to gate traffic admission.
+5. **`system_quiescent` (Diagnostic Status Only, Owned by System Wrapper `mesh_ni_top`):**
+   - A real-time system-wrapper diagnostic output (not a per-NI port) indicating whether the entire network is currently 100% idle:
+     $$\text{system\_quiescent} = \text{mesh\_ready} \land \left( \bigwedge_{n=0}^{M \times N - 1} \text{ni\_ready}[n] \right)$$
+   - Intended for power-down management, clock gating, and testbench completion detection. It never gates `tx_req_ready[n]`.
+
+| Signal | Owner Module | Category | Gated by Other Nodes' Traffic? |
+|---|---|---|:---:|
+| `mesh_ready` | `mesh_top` (M4) | Mesh Initialization / Quiescence | Yes (Router-level) |
+| `ni_ready[n]` | `flexnoc_ni[n]` | Local NI Idle Status | No |
+| `system_init_done` | `mesh_ni_top` (System Wrapper) | Latched Initialization Complete | No (Latched) |
+| `system_quiescent` | `mesh_ni_top` (System Wrapper) | Global Quiescence Diagnostic | Yes (Diagnostic only) |
+| `tx_req_ready[n]` | `flexnoc_ni[n]` | Local Transaction Admission | **No** |
 
 ---
 
-### 6. Endpoint Payload Adaptation (Addressing F-06)
+### 6. Endpoint Payload Adaptation & `FLIT_SINGLE` Symmetry (Addressing F-06 & F-R2-02)
 
-To support conventional 32-bit microprocessor buses (such as RISC-V memory interfaces or AXI4-Stream) while strictly preserving canonical `flexnoc_pkg.sv` wire framing:
+To support full 14-bit `FLIT_SINGLE` symmetry and 32-bit word alignment while strictly preserving canonical `flexnoc_pkg.sv` wire framing:
 - **Canonical Payload Capacities:**
   - `FLIT_HEAD`: 10 payload bits (`[9:0]`).
   - `FLIT_BODY` / `FLIT_TAIL`: 22 payload bits (`[21:0]`).
   - `FLIT_SINGLE`: 14 payload bits (`[13:0]`).
-- **Standard 32-Bit Alignment Mapping:**
-  - For $L=2$ packets: $10\text{ bits (HEAD)} + 22\text{ bits (TAIL)} = \mathbf{32\text{ bits}}$! A 2-flit packet carries exactly one standard 32-bit data word.
-  - For larger packets, the endpoint streaming interface accepts standard 22-bit slices (`tx_data[21:0]`).
-  - **Zero-Padding Semantics:** If an application core presents fewer than 22 valid payload bits, the endpoint zeroes the unused upper bits. The NI transmits the full 22-bit slice across the network without changing the canonical wire format.
+- **Unified 14-Bit Header Payload Port (`tx_head_payload[13:0]` / `rx_head_payload[13:0]`):**
+  - For $L=1$ (`FLIT_SINGLE`): All 14 bits `[13:0]` are carried symmetrically across `tx_head_payload[13:0]` $\to$ `flit[13:0]` $\to$ `rx_head_payload[13:0]`. Zero bits are discarded.
+  - For $L \ge 2$ (`FLIT_HEAD`): Bits `[9:0]` carry the 10-bit `FLIT_HEAD` payload (`flit[9:0]`). On TX, bits `[13:10]` are ignored (zero-padded by endpoint); on RX, `rx_head_payload[13:10]` is zero-padded (`4'b0000`).
+- **Standard 32-Bit Word Alignment Mapping:**
+  - For $L=2$ packets: `FLIT_HEAD` carries 10 payload bits (`tx_head_payload[9:0]`) and `FLIT_TAIL` carries 22 payload bits (`tx_data[21:0]`) across **two separate flits**, totaling $10 + 22 = \mathbf{32\text{ bits}}$ (one 32-bit endpoint word).
+  - For $L > 2$: Endpoints stream 22-bit slices (`tx_data[21:0]`). If an application core presents fewer than 22 valid payload bits in the final flit, the endpoint zeroes the unused upper bits.
 
 ---
 

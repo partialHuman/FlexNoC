@@ -35,7 +35,7 @@ flowchart LR
             R_EGR["Egress Ejection (out_local_*)"]
         end
         subgraph STAT_IF["Status & Readiness"]
-            SYS_STAT["system_init_done / system_quiescent / ni_ready"]
+            SYS_STAT["system_init_done (in) / ni_ready (out)"]
         end
     end
 
@@ -83,7 +83,7 @@ flowchart LR
 | `tx_dest_y` | `input` | `Y_WIDTH` | Target destination Y-coordinate |
 | `tx_pkt_id` | `input` | `8` | Packet tracking identifier ($pid$) |
 | `tx_len` | `input` | `5` | Packet length in flits ($L \in [1, 16]$) |
-| `tx_head_payload`| `input` | `10` | Payload carried in `FLIT_HEAD` (or low 10 bits of `FLIT_SINGLE`) |
+| `tx_head_payload`| `input` | `14` | Header/single payload: `[13:0]` for `FLIT_SINGLE` ($L=1$); `[9:0]` for `FLIT_HEAD` ($L \ge 2$, upper bits `[13:10]` ignored). |
 | `tx_data_valid` | `input` | 1 | **Payload Valid:** Endpoint presents subsequent body/tail payload word |
 | `tx_data_ready` | `output` | 1 | **Payload Ready:** NI is ready to ingest payload word |
 | `tx_data` | `input` | `22` | Payload slice for `FLIT_BODY` or `FLIT_TAIL` (`[21:0]`) |
@@ -101,7 +101,7 @@ flowchart LR
 | `rx_src_y` | `output` | `Y_WIDTH` | Source router Y-coordinate extracted from header |
 | `rx_pkt_id` | `output` | `8` | Packet identifier of arriving packet |
 | `rx_len` | `output` | `5` | Total packet length in flits ($1..16$) |
-| `rx_head_payload`| `output` | `10` | Extracted header payload slice |
+| `rx_head_payload`| `output` | `14` | Extracted header/single payload: `[13:0]` for `FLIT_SINGLE` ($L=1$); `{4'b0000, flit[9:0]}` for `FLIT_HEAD` ($L \ge 2$). |
 | `rx_data_valid` | `output` | 1 | **Payload Stream Valid:** Validates subsequent body/tail payload words as they emerge from the RX FIFO. |
 | `rx_data_ready` | `input` | 1 | **Payload Stream Ready:** Endpoint absorbs arriving payload slice |
 | `rx_data` | `output` | `22` | Arriving payload slice (`[21:0]`) |
@@ -128,15 +128,24 @@ flowchart LR
 
 ---
 
-#### 2.7 System Readiness & Status Interface (Resolving F-02)
+#### 2.7 System Readiness & Status Interface (Resolving F-02 & F-R2-03)
+Per-NI ports on `flexnoc_ni.sv`:
+
 | Signal | Direction | Width | Description |
 |---|---|---|---|
-| `system_init_done`| `input` | 1 | **Latched System Initialization:** Asserted once after reset release when all mesh routers and NIs complete initialization. **Remains high during active traffic.** |
-| `system_quiescent`| `output`| 1 | **Diagnostic Quiescence:** High when all routers and NIs have zero in-flight traffic and all FIFOs are empty. (Diagnostic only; never gates injection). |
-| `ni_ready` | `output` | 1 | Local NI initialization readiness status (FSMs idle, FIFOs empty). |
+| `system_init_done`| `input` | 1 | **Latched System Initialization:** Driven by system wrapper `mesh_ni_top` once all routers and NIs complete post-reset initialization. **Remains high during active traffic.** |
+| `ni_ready` | `output` | 1 | Local NI idle/initialization status: `rst_n && (tx_state == TX_IDLE) && (rx_state == RX_IDLE) && tx_pkt_buf_empty && !skid_valid && rx_fifo_empty`. |
 | `status_framing_err`| `output`| 4 | Framing anomaly code (ANOM-01 to ANOM-09), zero if clean |
-| `status_tx_busy` | `output` | 1 | High while TX engine is actively streaming an in-flight packet |
+| `status_tx_busy` | `output` | 1 | High while TX engine is actively collecting or injecting a packet |
 | `status_rx_busy` | `output` | 1 | High while RX engine is actively receiving an in-flight packet |
+
+System-wrapper ports on `mesh_ni_top.sv` (aggregating across all $M \times N$ nodes):
+
+| Signal | Direction | Width | Description |
+|---|---|---|---|
+| `mesh_ready` | `output` | 1 | Unmodified M4 mesh readiness (`rst_n && (&router_ready_all)`). |
+| `system_init_done` | `output` | 1 | Latched reset-completion signal; remains `1'b1` during active traffic. |
+| `system_quiescent` | `output` | 1 | **Diagnostic Quiescence:** `mesh_ready && (&ni_ready_all)`. High only when all routers and NIs are idle with empty buffers (diagnostic only; never gates injection). |
 
 ---
 
@@ -146,8 +155,8 @@ flowchart LR
 1. **Transfer Fire:** Transfer occurs on rising clock edge if and only if $\text{valid} \land \text{ready} == 1$.
 2. **Stability:** Once `valid` is asserted, all corresponding data and control signals must remain strictly static until the cycle the handshake fires.
 3. **No Combinational Ring:** Assertion of `valid` must never combinationally depend on `ready`.
-4. **Local Admission Isolation:** `tx_req_ready` depends strictly on local NI state:
-   $$\text{tx\_req\_ready} = \text{system\_init\_done} \land (\text{tx\_state} == \text{TX\_IDLE}) \land !\text{skid\_full}$$
+4. **Local Admission Isolation:** `tx_req_ready[n]` depends strictly on local NI state:
+   $$\text{tx\_req\_ready}[n] = \text{system\_init\_done} \land (\text{tx\_state}[n] == \text{TX\_IDLE}) \land \text{tx\_pkt\_buf\_empty}[n] \land !\text{skid\_valid}[n]$$
    It **must not** depend on `system_quiescent` or other nodes' activity.
 
 ---
@@ -174,9 +183,10 @@ SNGL: | 2'b11 |  dx  |  dy  |  sx  |  sy  |  pkt_id  |         single_payload   
        (FLIT_SINGLE)                                           (14 bits)
 ```
 
-#### 4.1 Standard 32-Bit Word Alignment (Addressing F-06)
-- For $L=2$: $10\text{ bits (HEAD)} + 22\text{ bits (TAIL)} = \mathbf{32\text{ bits}}$! A 2-flit packet carries exactly one standard 32-bit data word.
-- For $L > 2$: Endpoints stream 22-bit slices (`tx_data[21:0]`). If an application core provides fewer than 22 valid payload bits, the unused upper bits are zero-padded by the endpoint wrapper.
+#### 4.1 Standard 32-Bit Word Alignment & `FLIT_SINGLE` Symmetry (Addressing F-06 & F-R2-02)
+- For $L=1$ (`FLIT_SINGLE`): All 14 payload bits `[13:0]` map symmetrically between `tx_head_payload[13:0]`, `flit[13:0]`, and `rx_head_payload[13:0]`.
+- For $L=2$: `FLIT_HEAD` carries 10 payload bits (`tx_head_payload[9:0]`) and `FLIT_TAIL` carries 22 payload bits (`tx_data[21:0]`) across **two separate flits**, totaling $10 + 22 = \mathbf{32\text{ bits}}$ (one 32-bit word).
+- For $L > 2$: Endpoints stream 22-bit slices (`tx_data[21:0]`). If an application core provides fewer than 22 valid payload bits in the final flit, the unused upper bits are zero-padded by the endpoint wrapper.
 
 ---
 
