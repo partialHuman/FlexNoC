@@ -205,7 +205,7 @@ rx_rsp_ready:    ____/~~~~~\_____________________________________________  (Endp
 rx_data_valid:   __________/~~~~~\_____/~~~~~\_____/~~~~~\_____/~~~~~\___  (Flits streamed as they arrive)
 rx_data_ready:   ~~~~~~~~~~/~~~~~\~~~~~/~~~~~\~~~~~/~~~~~\~~~~~/~~~~~\~~~  (Endpoint absorbs continuously)
 rx_last:         ______________________________________________/~~~~~\___  (Asserted with TAIL)
-RX FIFO Count:      0     1     0     1     0     1     0     1     0     (Peak occupancy = 1 flit!)
+RX FIFO Count:      0     1     1     1     1     1     1     1     0     (Steady-state count = 1 via simultaneous push/pop)
 ```
 
 #### 5.2 Cut-Through Egress with Endpoint Stalling

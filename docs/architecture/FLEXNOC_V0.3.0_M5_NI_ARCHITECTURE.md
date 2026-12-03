@@ -82,11 +82,16 @@ The `flexnoc_ni` module comprises five internal sub-components:
     - `FLIT_BODY` / `FLIT_TAIL`: Injects 22-bit payload `[21:0]`.
     - `FLIT_SINGLE`: Injects 14-bit payload `[13:0]`.
 
-#### 2.3 Transmit Buffer & Router Injection Stage
+#### 2.3 Transmit Buffer & Router Injection Stage (Addressing F-05 & F-R2-04)
 - **Role:** Buffers and decouples packet flits driving `in_local_data/valid/ready`.
-- **Architectural Tradeoff & Selection (Addressing F-05):**
-  - Because the router Local ingress port already instantiates a 4-flit synchronous FIFO (`flexnoc_router.u_fifo_local`), instantiating an additional 4-flit FIFO inside the NI places two full FIFOs in series, adding an unnecessary clock cycle of latency.
-  - **Selected Architecture:** The NI TX injection stage uses a lightweight **1-stage registered skid buffer** (or 2-flit ping-pong buffer). It provides 100% register isolation for timing closure and cut-through forwarding with zero added cycle delay when the router is ready.
+- **Architectural Tradeoff & Selection (2-Entry Registered Skid Buffer):**
+  - Because the router Local ingress port already instantiates a 4-flit synchronous FIFO (`flexnoc_router.u_fifo_local`), instantiating a redundant 4-flit FIFO on the injection output adds unnecessary storage.
+  - A 1-entry registered skid buffer without combinational bypass halves sustained throughput (1 flit / 2 cycles), while a 1-entry buffer with combinational bypass creates a combinational path from `in_local_ready` to internal `tx_inject_ready`.
+  - **Selected Architecture:** A **2-entry registered skid buffer** (`skid_count[1:0]`, `wr_ptr`, `rd_ptr`, 2 × 32-bit registers; analytical estimate: 68 FFs).
+    - **Push:** `push_fire = push_valid && (skid_count < 2'd2)`.
+    - **Pop:** `pop_fire = (skid_count > 2'd0) && in_local_ready` (`in_local_valid = (skid_count > 2'd0)`).
+    - **Simultaneous Push & Pop:** `skid_count` remains unchanged (`1 -> 1`), achieving **100% sustained 1 flit/cycle throughput** with **zero combinational `in_local_ready` path**.
+    - **Empty / Full / Reset:** Empty when `skid_count == 0`; full when `skid_count == 2`; reset synchronously/asynchronously clears `skid_count <= 0`, `wr_ptr <= 0`, `rd_ptr <= 0`.
 
 #### 2.4 Router Ejection Ingestion Stage
 - **Role:** Ingests raw flits from `out_local_data/valid/ready`.
@@ -245,7 +250,7 @@ stateDiagram-v2
   1. Let the RX FIFO have capacity $C = 4$ flits.
   2. The packet consists of 16 flits: $F_1 = \text{HEAD}$, $F_2 \dots F_{15} = \text{BODY}$, $F_{16} = \text{TAIL}$.
   3. When $F_1$ arrives in the FIFO, `rx_rsp_valid` asserts to the endpoint in the same cycle (FWFT).
-  4. **Case A (Endpoint Ready):** The endpoint handshakes $F_1$ immediately. $F_1$ is popped. FIFO occupancy returns to 0. As subsequent body flits $F_k$ arrive, each flit is immediately handshaken and popped by the endpoint (`rx_data_valid && rx_data_ready`). Peak FIFO occupancy never exceeds 1 flit. All 16 flits flow through the FIFO with 1-cycle latency. Deadlock cannot occur.
+  4. **Case A (Endpoint Ready):** The endpoint handshakes $F_1$ immediately. $F_1$ is popped simultaneously as $F_2$ is pushed (`input_fifo.sv` `2'b11` simultaneous push/pop keeps `fifo_count` unchanged at `1`). Steady-state FIFO occupancy remains 1 flit until $F_{16}$ is popped (`fifo_count` returns to 0). Deadlock cannot occur.
   5. **Case B (Endpoint Stalls):** Suppose the endpoint stalls (`rx_data_ready = 0`) for $K$ cycles after accepting $F_1$. Arriving flits accumulate in the FIFO. If $K$ is large, occupancy reaches 4 flits. At occupancy 4, the FIFO deasserts `push_ready`, causing `out_local_ready = 0` to the router. The router cleanly holds remaining upstream flits in its internal crossbar buffers and inter-router links. The wormhole chain safely stalls. When the endpoint clears its stall (`rx_data_ready = 1`), the NI pops flits from the FIFO. Occupancy drops below 4, `out_local_ready` returns high, and the remaining upstream flits drain into the NI.
   6. In both cases, the FIFO never requires $C \ge L$ to complete a packet. Deadlock is impossible $\blacksquare$.
 
@@ -326,7 +331,7 @@ To support full 14-bit `FLIT_SINGLE` symmetry and 32-bit word alignment while st
 
 ### 7. End-to-End Transaction Sequence Diagram
 
-The complete cut-through transaction flow is illustrated below:
+The complete Store-and-Forward TX Admission + Cut-Through RX Streaming transaction flow is illustrated below:
 
 ```mermaid
 sequenceDiagram
@@ -337,35 +342,31 @@ sequenceDiagram
     participant NI_Dst as Destination NI
     participant EP_Dst as Destination Endpoint
 
-    Note over EP_Src,NI_Src: 1. Command Phase
+    Note over EP_Src,NI_Src: 1. TX Collection Phase (TX_IDLE -> TX_COLLECT)
     EP_Src->>NI_Src: tx_req_valid(dest_x, dest_y, pid, L=4, head_pld)
     NI_Src-->>EP_Src: tx_req_ready = 1 (Accepted)
+    EP_Src->>NI_Src: tx_data_valid(body1_pld)
+    EP_Src->>NI_Src: tx_data_valid(body2_pld)
+    EP_Src->>NI_Src: tx_data_valid(tail_pld)
+    Note over NI_Src: All L=4 flits verified & buffered; enters TX_INJECT
 
-    Note over NI_Src,Fabric: 2. VCT Injection
+    Note over NI_Src,NI_Dst: 2. Autonomous Injection & Cut-Through RX
     NI_Src->>Fabric: FLIT_HEAD (Establishes wormhole path)
-    
-    Note over Fabric,NI_Dst: 3. Cut-Through Egress Trigger
     Fabric->>NI_Dst: FLIT_HEAD arrives at Local Egress
     NI_Dst->>EP_Dst: rx_rsp_valid(src_x, src_y, pid, L=4, head_pld)
     EP_Dst-->>NI_Dst: rx_rsp_ready = 1 (Accepted)
 
-    Note over EP_Src,EP_Dst: 4. Cut-Through Streaming (BODY 1)
-    EP_Src->>NI_Src: tx_data_valid(body1_pld)
     NI_Src->>Fabric: FLIT_BODY_1
     Fabric->>NI_Dst: FLIT_BODY_1
     NI_Dst->>EP_Dst: rx_data_valid(body1_pld, rx_last=0)
     EP_Dst-->>NI_Dst: rx_data_ready = 1
 
-    Note over EP_Src,EP_Dst: 5. Cut-Through Streaming (BODY 2)
-    EP_Src->>NI_Src: tx_data_valid(body2_pld)
     NI_Src->>Fabric: FLIT_BODY_2
     Fabric->>NI_Dst: FLIT_BODY_2
     NI_Dst->>EP_Dst: rx_data_valid(body2_pld, rx_last=0)
     EP_Dst-->>NI_Dst: rx_data_ready = 1
 
-    Note over EP_Src,EP_Dst: 6. Tail & Completion
-    EP_Src->>NI_Src: tx_data_valid(tail_pld)
-    NI_Src->>Fabric: FLIT_TAIL
+    NI_Src->>Fabric: FLIT_TAIL (Real TAIL)
     NI_Src-->>EP_Src: tx_done = 1 (Local Injection Complete)
     Fabric->>NI_Dst: FLIT_TAIL (Releases mesh ORC locks)
     NI_Dst->>EP_Dst: rx_data_valid(tail_pld, rx_last=1)
