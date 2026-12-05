@@ -295,7 +295,9 @@ module tb_flexnoc_ni_tx;
         check("T01a: ni_ready high after reset", ni_ready === 1'b1);
         check("T01b: tx_req_ready high when system_init_done=1", tx_req_ready === 1'b1);
         check("T01c: in_local_valid low at idle", in_local_valid === 1'b0);
-        check("T01d: rx shell outputs tied off", rx_rsp_valid === 1'b0 && out_local_ready === 1'b0);
+        check("T01d: rx outputs idle and out_local_ready high after reset",
+              rx_rsp_valid === 1'b0 && rx_data_valid === 1'b0 &&
+              out_local_ready === 1'b1 && rx_error === 1'b0);
 
         // Verify system_init_done=0 gates tx_req_ready
         system_init_done = 1'b0; #1;
