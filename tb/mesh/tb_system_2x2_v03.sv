@@ -261,8 +261,7 @@ module tb_system_2x2_v03;
     // Global Simulation Watchdog
     always @(posedge clk) begin
         if (cyc_cnt >= int'(GLOBAL_WATCHDOG_CYC)) begin
-            $display("[FATAL] Global watchdog expired at cycle %0d!", cyc_cnt);
-            $finish(1);
+            $fatal(1, "[FATAL] Global watchdog expired at cycle %0d!", cyc_cnt);
         end
     end
 
@@ -905,8 +904,7 @@ module tb_system_2x2_v03;
             $display("[ALL TESTS PASSED]");
             $finish(0);
         end else begin
-            $display("[TEST SUITE FAILED] fail_count=%0d", fail_count);
-            $finish(1);
+            $fatal(1, "[TEST SUITE FAILED] fail_count=%0d", fail_count);
         end
     end
 
