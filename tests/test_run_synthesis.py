@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""
+Unit tests for scripts/run_synthesis.py.
+Covers target registry, deferred Yosys script construction, width-aware
+hierarchical register-bit accounting (Cases A-H), structured stat/netlist
+validation, stale artifact cleanup, and failure propagation.
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import MagicMock, patch
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from scripts import run_synthesis
+
+
+def _make_stat_json(num_cells, cells_by_type, num_memories=0, num_memory_bits=0):
+    return {
+        "design": {
+            "num_cells": num_cells,
+            "num_submodules": 0,
+            "num_wires": 10,
+            "num_wire_bits": 64,
+            "num_memories": num_memories,
+            "num_memory_bits": num_memory_bits,
+            "num_cells_by_type": cells_by_type,
+        }
+    }
+
+
+class TestSynthesisRegistryAndScript(unittest.TestCase):
+    def test_legacy_and_m5_targets_registered(self):
+        names = [t["name"] for t in run_synthesis.SYNTH_TARGETS]
+        for req in [
+            "input_fifo",
+            "round_robin_arbiter",
+            "flexnoc_router",
+            "mesh_2x2",
+            "mesh_4x4",
+            "tx_pkt_buffer",
+            "tx_skid_buffer",
+            "flexnoc_ni",
+            "mesh_ni_top_2x2",
+            "mesh_ni_top_4x4",
+            "mesh_ni_top_3x2",
+        ]:
+            self.assertIn(req, names)
+        self.assertEqual(len(run_synthesis.SYNTH_TARGETS), 11)
+
+    def test_select_targets_and_invalid_cli(self):
+        self.assertEqual(len(run_synthesis.select_targets("all")), 11)
+        self.assertEqual(len(run_synthesis.select_targets("legacy")), 5)
+        self.assertEqual(len(run_synthesis.select_targets("m5")), 6)
+        self.assertEqual([t["name"] for t in run_synthesis.select_targets("flexnoc_ni")], ["flexnoc_ni"])
+        self.assertEqual(run_synthesis.select_targets("does_not_exist"), [])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_synthesis.main(["does_not_exist"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Unknown synthesis target", buf.getvalue())
+
+    def test_yosys_script_uses_deferred_elaboration_and_json_exports(self):
+        tgt = run_synthesis.select_targets("mesh_ni_top_4x4")[0]
+        script = run_synthesis.build_yosys_script(
+            tgt, "results/synth_mesh_ni_top_4x4_stat.json", "results/synth_mesh_ni_top_4x4_netlist.json"
+        )
+        self.assertIn("read_verilog -sv -defer -Irtl/common rtl/arbitration/output_reservation_controller.sv", script)
+        self.assertIn("read_verilog -sv -defer -Irtl/common rtl/ni/flexnoc_ni.sv", script)
+        self.assertIn("read_verilog -sv -defer -Irtl/common rtl/network/mesh_ni_top.sv", script)
+        self.assertIn("hierarchy -check -top mesh_ni_top -chparam MESH_WIDTH 4 -chparam MESH_HEIGHT 4", script)
+        self.assertIn("check -assert", script)
+        self.assertIn("tee -q -o results/synth_mesh_ni_top_4x4_stat.json stat -json", script)
+        self.assertIn("write_json results/synth_mesh_ni_top_4x4_netlist.json", script)
+
+
+class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
+    def test_case_a_and_h_multibit_and_binary_width_encoding(self):
+        netlist = {
+            "modules": {
+                "top": {
+                    "cells": {
+                        "r8": {"type": "$dff", "parameters": {"WIDTH": "00000000000000000000000000001000"}},
+                        "r16": {"type": "$dffe", "parameters": {"WIDTH": "32'00000000000000000000000000010000"}},
+                        "r32": {"type": "$adffe", "parameters": {"WIDTH": "00000000000000000000000000100000"}},
+                    }
+                }
+            }
+        }
+        res = run_synthesis.count_hierarchy_registers(netlist, "top")
+        self.assertEqual(res["sequential_instances"], 3)
+        self.assertEqual(res["register_bits"], 56)
+
+    def test_case_b_and_c_repeated_and_nested_hierarchy(self):
+        netlist = {
+            "modules": {
+                "leaf": {
+                    "cells": {
+                        "reg_a": {"type": "$adff", "parameters": {"WIDTH": "00000000000000000000000000000100"}},
+                    }
+                },
+                "mid": {
+                    "cells": {
+                        "u0": {"type": "leaf", "parameters": {}},
+                        "u1": {"type": "leaf", "parameters": {}},
+                        "m_reg": {"type": "$sdffe", "parameters": {"WIDTH": "00000000000000000000000000000011"}},
+                    }
+                },
+                "top": {
+                    "cells": {
+                        "m0": {"type": "mid", "parameters": {}},
+                        "m1": {"type": "mid", "parameters": {}},
+                        "t_reg": {"type": "$sdff", "parameters": {"WIDTH": "00000000000000000000000000000001"}},
+                    }
+                },
+            }
+        }
+        res = run_synthesis.count_hierarchy_registers(netlist, "top")
+        # Each mid has 2*4 + 3 = 11 bits (3 instances). Two mids = 22 bits (6 instances) + 1 top bit = 23 bits, 7 instances.
+        self.assertEqual(res["sequential_instances"], 7)
+        self.assertEqual(res["register_bits"], 23)
+
+    def test_case_d_and_f_seq_variants_and_combinational_exclusion(self):
+        netlist = {
+            "modules": {
+                "top": {
+                    "cells": {
+                        "c1": {"type": "$dff", "parameters": {"WIDTH": "0001"}},
+                        "c2": {"type": "$dffe", "parameters": {"WIDTH": "0010"}},
+                        "c3": {"type": "$adff", "parameters": {"WIDTH": "0011"}},
+                        "c4": {"type": "$adffe", "parameters": {"WIDTH": "0100"}},
+                        "c5": {"type": "$sdff", "parameters": {"WIDTH": "0101"}},
+                        "c6": {"type": "$sdffe", "parameters": {"WIDTH": "0110"}},
+                        "m1": {"type": "$mux", "parameters": {"WIDTH": "100000"}},
+                        "a1": {"type": "$add", "parameters": {"WIDTH": "100000"}},
+                    }
+                }
+            }
+        }
+        res = run_synthesis.count_hierarchy_registers(netlist, "top")
+        self.assertEqual(res["sequential_instances"], 6)
+        self.assertEqual(res["register_bits"], 1 + 2 + 3 + 4 + 5 + 6)
+
+    def test_case_e_malformed_width_raises_parse_error(self):
+        bad_netlist = {
+            "modules": {
+                "top": {
+                    "cells": {
+                        "r_bad": {"type": "$dffe", "parameters": {}},
+                    }
+                }
+            }
+        }
+        with self.assertRaises(run_synthesis.SynthesisParseError):
+            run_synthesis.count_hierarchy_registers(bad_netlist, "top")
+
+        with self.assertRaises(run_synthesis.SynthesisParseError):
+            run_synthesis.decode_yosys_param_int("0000")
+
+        with self.assertRaises(run_synthesis.SynthesisParseError):
+            run_synthesis.decode_yosys_param_int("invalid")
+
+    def test_case_g_abstract_memory_not_added_to_register_bits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stat_p = os.path.join(tmp, "stat.json")
+            net_p = os.path.join(tmp, "net.json")
+            with open(stat_p, "w") as f:
+                json.dump(
+                    _make_stat_json(
+                        2,
+                        {"$dffe": 1, "$mem_v2": 1},
+                        num_memories=1,
+                        num_memory_bits=512,
+                    ),
+                    f,
+                )
+            with open(net_p, "w") as f:
+                json.dump(
+                    {
+                        "modules": {
+                            "top": {
+                                "cells": {
+                                    "ctrl": {"type": "$dffe", "parameters": {"WIDTH": "0100"}},
+                                    "mem0": {"type": "$mem_v2", "parameters": {}},
+                                }
+                            }
+                        }
+                    },
+                    f,
+                )
+            parsed = run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
+            self.assertEqual(parsed["register_bits"], 4)
+            self.assertEqual(parsed["num_memories"], 1)
+            self.assertEqual(parsed["num_memory_bits"], 512)
+
+
+class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
+    @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
+    @patch("scripts.run_synthesis.subprocess.run")
+    def test_stale_artifacts_removed_before_failed_run(self, mock_run, _mock_find):
+        with tempfile.TemporaryDirectory() as tmp:
+            stat_p = os.path.join(tmp, "synth_tx_skid_buffer_stat.json")
+            net_p = os.path.join(tmp, "synth_tx_skid_buffer_netlist.json")
+            with open(stat_p, "w") as f:
+                json.dump(_make_stat_json(1, {"$dffe": 1}), f)
+            with open(net_p, "w") as f:
+                json.dump({"modules": {"tx_skid_buffer": {"cells": {"r": {"type": "$dffe", "parameters": {"WIDTH": "01"}}}}}}, f)
+
+            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="ERROR: Hierarchy check failed")
+            tgt = run_synthesis.select_targets("tx_skid_buffer")[0]
+            res = run_synthesis.synth_target(tgt, results_dir=tmp)
+            self.assertIn("error", res)
+            self.assertFalse(os.path.exists(stat_p))
+            self.assertFalse(os.path.exists(net_p))
+
+    @patch("scripts.run_synthesis.find_yosys", return_value=None)
+    def test_missing_yosys_returns_nonzero(self, _mock_find):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_synthesis.main(["tx_skid_buffer"])
+        self.assertEqual(rc, 1)
+
+    @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
+    @patch("scripts.run_synthesis.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["yosys"], timeout=5))
+    def test_timeout_returns_nonzero(self, _mock_run, _mock_find):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_synthesis.main(["tx_skid_buffer"])
+        self.assertEqual(rc, 1)
+        self.assertIn("timed out", buf.getvalue())
+
+    def test_malformed_json_and_latch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stat_p = os.path.join(tmp, "stat.json")
+            net_p = os.path.join(tmp, "net.json")
+            with open(stat_p, "w") as f:
+                f.write("{bad json")
+            with open(net_p, "w") as f:
+                f.write("{}")
+            with self.assertRaises(run_synthesis.SynthesisParseError):
+                run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
+
+            with open(stat_p, "w") as f:
+                json.dump(_make_stat_json(1, {"$dlatch": 1}), f)
+            with open(net_p, "w") as f:
+                json.dump({"modules": {"top": {"cells": {"l0": {"type": "$dlatch", "parameters": {}}}}}}, f)
+            with self.assertRaises(run_synthesis.SynthesisParseError):
+                run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
+
+
+if __name__ == "__main__":
+    unittest.main()
