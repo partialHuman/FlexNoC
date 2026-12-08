@@ -15,6 +15,7 @@ import time
 from typing import Dict, List, Optional, Set, Tuple
 
 DEFAULT_SYNTH_TIMEOUT = 120
+DEFAULT_SYNTH_OUT_DIR = "results/synthesis"
 MEASUREMENT_STAGE = "proc; opt; check -assert (generic RTLIL, pre-techmap)"
 
 SEQ_CELL_TYPES = {
@@ -157,12 +158,18 @@ class SynthesisParseError(ValueError):
 
 
 def setup_env() -> None:
-    """Configure OSS CAD Suite toolchain paths when present."""
+    """Configure OSS CAD Suite toolchain paths when present on Windows."""
+    if os.name != "nt":
+        return
     oss_root = os.path.expanduser("~/scoop/apps/oss-cad-suite-nightly/current")
     oss_bin = os.path.join(oss_root, "bin")
     oss_lib = os.path.join(oss_root, "lib")
     if os.path.isdir(oss_bin):
-        os.environ["PATH"] = f"{oss_bin};{oss_lib};{os.environ.get('PATH', '')}"
+        path_parts = [oss_bin, oss_lib]
+        existing_path = os.environ.get("PATH", "")
+        if existing_path:
+            path_parts.append(existing_path)
+        os.environ["PATH"] = os.pathsep.join(path_parts)
 
 
 def find_yosys() -> Optional[str]:
@@ -507,12 +514,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=DEFAULT_SYNTH_TIMEOUT,
         help=f"Yosys timeout in seconds per target (default: {DEFAULT_SYNTH_TIMEOUT}).",
     )
+    parser.add_argument(
+        "--out-dir",
+        default=DEFAULT_SYNTH_OUT_DIR,
+        help=f"Directory for generated synthesis artifacts and summary JSON (default: {DEFAULT_SYNTH_OUT_DIR}).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     setup_env()
-    os.makedirs("results", exist_ok=True)
 
     try:
         args = parse_args(argv)
@@ -523,11 +534,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[ERROR] Invalid --timeout value: {args.timeout}. Must be > 0.")
         return 1
 
+    out_dir = args.out_dir
+    os.makedirs(out_dir, exist_ok=True)
+
     targets = select_targets(args.target)
     if not targets:
         valid_names = ", ".join(t["name"] for t in SYNTH_TARGETS)
         print(f"[ERROR] Unknown synthesis target '{args.target}'. Valid targets: all, legacy, m5, {valid_names}")
         return 1
+
+    yosys_version = None
+    yosys_exe = find_yosys()
+    if yosys_exe:
+        try:
+            ver_res = subprocess.run([yosys_exe, "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            if ver_res.returncode == 0 and ver_res.stdout.strip():
+                yosys_version = ver_res.stdout.strip().splitlines()[0]
+        except (OSError, subprocess.TimeoutExpired):
+            yosys_version = None
 
     print("=" * 94)
     print(f" Running Yosys Synthesis Sweeps ({MEASUREMENT_STAGE})")
@@ -541,7 +565,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary = []
     failures = []
     for tgt in targets:
-        m = synth_target(tgt, results_dir="results", timeout=args.timeout)
+        m = synth_target(tgt, results_dir=out_dir, timeout=args.timeout)
         if "error" in m:
             failures.append(m)
             print(f" {tgt['name']:<20} | {tgt['top']:<13} | ERROR: {m['error'][:45]}")
@@ -553,11 +577,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{m['num_memory_bits']:>7} | {m['latches']:>7} | {m['duration']:>5.2f}s"
             )
 
-    out_json = "results/synthesis_summary.json"
+    out_json = os.path.join(out_dir, "synthesis_summary.json").replace("\\", "/")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(
             {
                 "stage": MEASUREMENT_STAGE,
+                "yosys_version": yosys_version,
                 "targets_requested": len(targets),
                 "targets_passed": len(summary),
                 "targets_failed": len(failures),

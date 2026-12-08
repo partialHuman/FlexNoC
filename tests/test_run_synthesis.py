@@ -256,6 +256,64 @@ class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
             with self.assertRaises(run_synthesis.SynthesisParseError):
                 run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
 
+    def test_default_out_dir_isolates_from_historical_summary(self):
+        self.assertEqual(run_synthesis.DEFAULT_SYNTH_OUT_DIR, "results/synthesis")
+        args = run_synthesis.parse_args([])
+        self.assertEqual(args.out_dir, "results/synthesis")
+
+    @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
+    @patch("scripts.run_synthesis.subprocess.run")
+    def test_out_dir_writes_isolated_summary_without_touching_legacy_path(self, mock_run, _mock_find):
+        with tempfile.TemporaryDirectory() as tmp:
+            def _fake_run(cmd, **_kwargs):
+                if "-V" in cmd:
+                    return MagicMock(returncode=0, stdout="Yosys 0.70+219\n", stderr="")
+                with open(os.path.join(tmp, "synth_tx_skid_buffer_stat.json"), "w") as f:
+                    json.dump(_make_stat_json(23, {"$adffe": 3, "$dffe": 2}), f)
+                with open(os.path.join(tmp, "synth_tx_skid_buffer_netlist.json"), "w") as f:
+                    json.dump(
+                        {
+                            "modules": {
+                                "tx_skid_buffer": {
+                                    "cells": {
+                                        "r0": {"type": "$dffe", "parameters": {"WIDTH": "00100000"}},
+                                        "r1": {"type": "$dffe", "parameters": {"WIDTH": "00100000"}},
+                                        "r2": {"type": "$adffe", "parameters": {"WIDTH": "00000001"}},
+                                        "r3": {"type": "$adffe", "parameters": {"WIDTH": "00000001"}},
+                                        "r4": {"type": "$adffe", "parameters": {"WIDTH": "00000010"}},
+                                    }
+                                }
+                            }
+                        },
+                        f,
+                    )
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            mock_run.side_effect = _fake_run
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_synthesis.main(["tx_skid_buffer", "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            summary_p = os.path.join(tmp, "synthesis_summary.json")
+            self.assertTrue(os.path.isfile(summary_p))
+            data = json.load(open(summary_p))
+            self.assertEqual(data["yosys_version"], "Yosys 0.70+219")
+            self.assertEqual(data["targets_passed"], 1)
+            self.assertEqual(data["results"][0]["register_bits"], 68)
+
+    def test_setup_env_uses_os_pathsep_and_respects_platform(self):
+        with patch.object(run_synthesis.os, "name", "posix"), patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+            run_synthesis.setup_env()
+            self.assertEqual(os.environ["PATH"], "/usr/bin")
+
+        with patch.object(run_synthesis.os, "name", "nt"), patch.object(
+            run_synthesis.os.path, "isdir", return_value=True
+        ), patch.dict(os.environ, {"PATH": "C:\\Windows"}, clear=True):
+            run_synthesis.setup_env()
+            parts = os.environ["PATH"].split(os.pathsep)
+            self.assertEqual(parts[-1], "C:\\Windows")
+            self.assertEqual(len(parts), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

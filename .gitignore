@@ -51,6 +51,7 @@ waveforms/*.vcd
 waveforms/*.fst
 results/raw/
 results/temp/
+results/synthesis/
 *.vvp
 results/*.vvp
 results/*.ys
