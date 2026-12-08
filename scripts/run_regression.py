@@ -200,12 +200,18 @@ TEST_SUITES = [
 
 
 def setup_env() -> None:
-    """Configure OSS CAD Suite toolchain paths when present."""
+    """Configure OSS CAD Suite toolchain paths when present on Windows."""
+    if os.name != "nt":
+        return
     oss_root = os.path.expanduser("~/scoop/apps/oss-cad-suite-nightly/current")
     oss_bin = os.path.join(oss_root, "bin")
     oss_lib = os.path.join(oss_root, "lib")
     if os.path.isdir(oss_bin):
-        os.environ["PATH"] = f"{oss_bin};{oss_lib};{os.environ.get('PATH', '')}"
+        path_parts = [oss_bin, oss_lib]
+        existing_path = os.environ.get("PATH", "")
+        if existing_path:
+            path_parts.append(existing_path)
+        os.environ["PATH"] = os.pathsep.join(path_parts)
         os.environ["VERILATOR_ROOT"] = os.path.join(oss_root, "share", "verilator")
 
 

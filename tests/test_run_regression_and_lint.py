@@ -234,6 +234,48 @@ class TestLintRunner(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Unknown lint target", buf.getvalue())
 
+    @patch("scripts.run_lint.find_verilator", return_value="verilator_bin")
+    @patch("scripts.run_lint.subprocess.run")
+    def test_lint_timeout_propagates_nonzero(self, mock_run, _mock_find):
+        m_ok = MagicMock(returncode=0)
+        mock_run.side_effect = [
+            m_ok,
+            subprocess.TimeoutExpired(cmd=["verilator_bin"], timeout=5),
+            m_ok,
+            m_ok,
+            m_ok,
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_lint.main(["all", "--timeout", "5"])
+        self.assertEqual(rc, 1)
+        out = buf.getvalue()
+        self.assertIn("TIMEOUT", out)
+        self.assertIn("flexnoc_ni", out)
+        self.assertIn("4/5 Configurations Passed", out)
+
+    def test_setup_env_uses_os_pathsep_and_respects_platform(self):
+        for mod in (run_regression, run_lint):
+            with patch.object(mod.os, "name", "posix"), patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+                mod.setup_env()
+                self.assertEqual(os.environ["PATH"], "/usr/bin")
+
+            with patch.object(mod.os, "name", "nt"), patch.object(mod.os.path, "isdir", return_value=True), patch.dict(
+                os.environ, {"PATH": "C:\\Windows"}, clear=True
+            ):
+                mod.setup_env()
+                parts = os.environ["PATH"].split(os.pathsep)
+                self.assertEqual(parts[-1], "C:\\Windows")
+                self.assertEqual(len(parts), 3)
+
+            with patch.object(mod.os, "name", "nt"), patch.object(mod.os.path, "isdir", return_value=True), patch.dict(
+                os.environ, {}, clear=True
+            ):
+                mod.setup_env()
+                parts = os.environ["PATH"].split(os.pathsep)
+                self.assertEqual(len(parts), 2)
+                self.assertNotIn("", parts)
+
 
 if __name__ == "__main__":
     unittest.main()
