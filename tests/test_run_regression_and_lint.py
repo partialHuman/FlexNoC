@@ -256,21 +256,23 @@ class TestLintRunner(unittest.TestCase):
 
     def test_setup_env_uses_os_pathsep_and_respects_platform(self):
         for mod in (run_regression, run_lint):
-            with patch.object(mod.os, "name", "posix"), patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+            with patch.object(mod.os, "name", "posix"), patch.object(mod.os, "pathsep", ":"), patch.dict(
+                os.environ, {"PATH": "/usr/bin"}, clear=True
+            ):
                 mod.setup_env()
                 self.assertEqual(os.environ["PATH"], "/usr/bin")
 
-            with patch.object(mod.os, "name", "nt"), patch.object(mod.os.path, "isdir", return_value=True), patch.dict(
-                os.environ, {"PATH": "C:\\Windows"}, clear=True
-            ):
+            with patch.object(mod.os, "name", "nt"), patch.object(mod.os, "pathsep", ";"), patch.object(
+                mod.os.path, "isdir", return_value=True
+            ), patch.dict(os.environ, {"PATH": "C:\\Windows"}, clear=True):
                 mod.setup_env()
                 parts = os.environ["PATH"].split(os.pathsep)
                 self.assertEqual(parts[-1], "C:\\Windows")
                 self.assertEqual(len(parts), 3)
 
-            with patch.object(mod.os, "name", "nt"), patch.object(mod.os.path, "isdir", return_value=True), patch.dict(
-                os.environ, {}, clear=True
-            ):
+            with patch.object(mod.os, "name", "nt"), patch.object(mod.os, "pathsep", ";"), patch.object(
+                mod.os.path, "isdir", return_value=True
+            ), patch.dict(os.environ, {}, clear=True):
                 mod.setup_env()
                 parts = os.environ["PATH"].split(os.pathsep)
                 self.assertEqual(len(parts), 2)

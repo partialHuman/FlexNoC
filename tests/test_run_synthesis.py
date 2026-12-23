@@ -302,11 +302,13 @@ class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
             self.assertEqual(data["results"][0]["register_bits"], 68)
 
     def test_setup_env_uses_os_pathsep_and_respects_platform(self):
-        with patch.object(run_synthesis.os, "name", "posix"), patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+        with patch.object(run_synthesis.os, "name", "posix"), patch.object(run_synthesis.os, "pathsep", ":"), patch.dict(
+            os.environ, {"PATH": "/usr/bin"}, clear=True
+        ):
             run_synthesis.setup_env()
             self.assertEqual(os.environ["PATH"], "/usr/bin")
 
-        with patch.object(run_synthesis.os, "name", "nt"), patch.object(
+        with patch.object(run_synthesis.os, "name", "nt"), patch.object(run_synthesis.os, "pathsep", ";"), patch.object(
             run_synthesis.os.path, "isdir", return_value=True
         ), patch.dict(os.environ, {"PATH": "C:\\Windows"}, clear=True):
             run_synthesis.setup_env()
