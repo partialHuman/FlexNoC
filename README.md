@@ -6,276 +6,158 @@
 [![Lint: Verilator Clean](https://img.shields.io/badge/Lint-Verilator%20Clean-brightgreen.svg)](scripts/run_lint.py)
 [![Regression](https://img.shields.io/badge/Regression-100%25%20Passing-success.svg)](scripts/run_regression.py)
 
-**FlexNoC** is a standalone, parameterizable, packet-switched Network-on-Chip (NoC) hardware IP core implemented in synthesizable SystemVerilog. Designed for low-latency, high-throughput on-chip communication across multi-core processors, distributed accelerators, and memory tiles, FlexNoC combines deterministic dimension-order XY routing, starvation-free round-robin arbitration, and credit-less ready/valid flow control.
+> [!NOTE]
+> **Release Candidate Status (`v0.3.0-rc`):** This branch (`planning/v0.3.0-implementation-readiness`) holds the **FlexNoC v0.3.0 release candidate**, extending the stable **`v0.2.0`** baseline with multi-flit (`1`–`16` flit) routing, packet-aware routers, and endpoint Network Interfaces (`flexnoc_ni` / `mesh_ni_top`). All local verification, lint, synthesis, and Python automation checks pass; **hosted GitHub Actions Ubuntu CI execution remains pending** prior to stable `v0.3.0` publication.
+
+**FlexNoC** is a standalone, parameterizable, packet-switched Network-on-Chip (NoC) hardware IP core implemented in synthesizable SystemVerilog. Designed for on-chip communication across multicore processors, distributed accelerators, and memory tiles, FlexNoC combines deterministic X-first XY dimension-order routing, starvation-free round-robin arbitration with per-packet output reservation, and credit-less ready/valid flow control.
 
 ---
 
-## 1. Project Highlights & Architecture
+## 1. Project Highlights & v0.3.0 Architecture
 
-- **Modular 5-Port Router Microarchitecture**: Decoupled ingress buffers (First-Word Fall-Through), combinational route computation, independent per-output arbiters, and non-blocking $5\times 5$ crossbar switch.
-- **2D Mesh Topology**: Automated grid generator supporting configurable $M \times N$ dimensions with boundary condition handling ($2\times 2$ and $4\times 4$ verified).
-- **Dimension-Order XY Routing**: Deadlock-free routing under standard endpoint consumption assumptions, enforced by prohibiting turns from Y dimension into X dimension; empirically validated with zero deadlocks observed across all tested scenarios.
-- **Strictly Fair Arbitration**: Round-robin output arbitration updated strictly on confirmed downstream handshakes.
-- **Zero Combinational Ready Loops**: Input FIFO buffering guarantees that ingress `ready` is combinationally decoupled from egress `ready`.
-- **Reproducible Verification & Benchmark Suite**: 100% self-checking regression testbenches, cycle-accurate performance sweeps across multiple workloads, and automated Yosys gate synthesis.
-
-```mermaid
-flowchart TD
-    subgraph Mesh_4x4 ["FlexNoC 4x4 Mesh Grid"]
-        R00["Tile (0,0)"] <-->|E/W| R10["Tile (1,0)"] <-->|E/W| R20["Tile (2,0)"] <-->|E/W| R30["Tile (3,0)"]
-        R01["Tile (0,1)"] <-->|E/W| R11["Tile (1,1)"] <-->|E/W| R21["Tile (2,1)"] <-->|E/W| R31["Tile (3,1)"]
-        R02["Tile (0,2)"] <-->|E/W| R12["Tile (1,2)"] <-->|E/W| R22["Tile (2,2)"] <-->|E/W| R32["Tile (3,2)"]
-        R03["Tile (0,3)"] <-->|E/W| R13["Tile (1,3)"] <-->|E/W| R23["Tile (2,3)"] <-->|E/W| R33["Tile (3,3)"]
-        
-        R00 <-->|N/S| R01 <-->|N/S| R02 <-->|N/S| R03
-        R10 <-->|N/S| R11 <-->|N/S| R12 <-->|N/S| R13
-        R20 <-->|N/S| R21 <-->|N/S| R22 <-->|N/S| R23
-        R30 <-->|N/S| R31 <-->|N/S| R32 <-->|N/S| R33
-    end
-```
-
----
-
-## 2. Router Microarchitecture
+- **Multi-Flit Packet Framing (1–16 Flits):** Canonical 32-bit `FLIT_HEAD`, `FLIT_BODY`, `FLIT_TAIL`, and `FLIT_SINGLE` encoding with 22-bit BODY/TAIL payloads and 14-bit `FLIT_SINGLE` payloads.
+- **Packet-Aware 5-Port Router (`flexnoc_router`):** Synchronous FWFT ingress queues (`input_fifo`), ingress packet controller (`ingress_port_controller`), combinational X-first XY routing (`route_compute`), per-output round-robin arbitration (`round_robin_arbiter`), output reservation controller (`output_reservation_controller`), and non-blocking $5\times 5$ crossbar (`crossbar_switch`).
+- **Endpoint Network Interface (`flexnoc_ni`):**
+  - **Store-and-Forward TX Path:** Collects all $L \in [1, 16]$ flits into a flushable 16-entry packet buffer (`tx_pkt_buffer`) before injection, uses a registered 2-entry `tx_skid_buffer` (zero combinational path from `in_local_ready`), and aborts stalled endpoint collections locally (`TX_ABORT`, `tx_error=1`, 0 mesh flits injected).
+  - **Cut-Through RX Path:** Depth-4 FWFT `input_fifo` operates independently of TX, asserting `rx_rsp_valid` immediately upon `FLIT_HEAD` or `FLIT_SINGLE` arrival without waiting for `FLIT_TAIL`, with framing anomaly detection (`rx_error`, `status_framing_err`).
+- **System-Level Wrapper (`mesh_ni_top`):** Integrates `mesh_top` (`.MULTI_FLIT_ENABLE(1'b1)`) with `MESH_WIDTH * MESH_HEIGHT` `flexnoc_ni` instances (`NODE_ID = y * MESH_WIDTH + x`), providing `mesh_ready`, latched `system_init_done`, diagnostic-only `system_quiescent`, and un-gated per-node `tx_req_ready`.
 
 ```mermaid
 flowchart LR
-    subgraph Ingress ["Ingress Ports (x5)"]
-        IN_L["In Local"] --> FIFO_L["Input FIFO (Depth D)"]
-        IN_N["In North"] --> FIFO_N["Input FIFO (Depth D)"]
-        IN_E["In East"] --> FIFO_E["Input FIFO (Depth D)"]
-        IN_S["In South"] --> FIFO_S["Input FIFO (Depth D)"]
-        IN_W["In West"] --> FIFO_W["Input FIFO (Depth D)"]
-    end
-
-    subgraph RC ["Route Computation"]
-        FIFO_L --> RC_L["Route Compute"]
-        FIFO_N --> RC_N["Route Compute"]
-        FIFO_E --> RC_E["Route Compute"]
-        FIFO_S --> RC_S["Route Compute"]
-        FIFO_W --> RC_W["Route Compute"]
-    end
-
-    subgraph Switch ["Switching & Arbitration"]
-        RC_L & RC_N & RC_E & RC_S & RC_W --> REQ_MAT["Request Matrix (5x5)"]
-        REQ_MAT --> ARB["5x Round-Robin Arbiters"]
-        ARB --> XBAR["5x5 Crossbar Switch"]
-    end
-
-    subgraph Egress ["Egress Ports (x5)"]
-        XBAR --> OUT_L["Out Local"]
-        XBAR --> OUT_N["Out North"]
-        XBAR --> OUT_E["Out East"]
-        XBAR --> OUT_S["Out South"]
-        XBAR --> OUT_W["Out West"]
-    end
+    EP_TX["Endpoint TX"] -->|"tx_req / tx_data"| NI_TX["flexnoc_ni TX\n(tx_pkt_buffer[16] + tx_skid_buffer[2])"]
+    NI_TX -->|"in_local (registered)"| RTR_SRC["Source Router\n(PORT_LOCAL -> IPC -> XY + ORC -> XBar)"]
+    RTR_SRC -->|"X-first XY Mesh"| RTR_DST["Destination Router\n(PORT_LOCAL)"]
+    RTR_DST -->|"out_local"| NI_RX["flexnoc_ni RX\n(Cut-Through input_fifo[4])"]
+    NI_RX -->|"rx_rsp / rx_data"| EP_RX["Endpoint RX"]
 ```
-
-### Router Port Map
-
-| Port Name | Direction | Encoding | Function |
-| :--- | :--- | :---: | :--- |
-| `PORT_LOCAL` | Bidirectional | `3'd0` | Connection to local tile endpoint / network interface |
-| `PORT_NORTH` | Bidirectional | `3'd1` | Inter-router link to $(X, Y-1)$ |
-| `PORT_EAST`  | Bidirectional | `3'd2` | Inter-router link to $(X+1, Y)$ |
-| `PORT_SOUTH` | Bidirectional | `3'd3` | Inter-router link to $(X, Y+1)$ |
-| `PORT_WEST`  | Bidirectional | `3'd4` | Inter-router link to $(X-1, Y)$ |
 
 ---
 
-## 3. Protocol & Packet Format
+## 2. Protocol, Packet Format, & Compatibility
 
-FlexNoC uses a fixed-width single-flit format (default 32 bits, parameterizable):
+### Canonical 32-Bit Wire Format ([FLEXNOC_V0.3.0_PACKET_FORMAT.md](docs/architecture/FLEXNOC_V0.3.0_PACKET_FORMAT.md))
+- **`[31:30]` `flit_type`:** `2'b00` (`FLIT_HEAD`), `2'b01` (`FLIT_BODY`), `2'b10` (`FLIT_TAIL`), `2'b11` (`FLIT_SINGLE`).
+- **`FLIT_HEAD` (`2'b00`):** `[29:28]` `dest_x`, `[27:26]` `dest_y`, `[25:24]` `src_x`, `[23:22]` `src_y`, `[21:14]` `pkt_id[7:0]`, `[13:10]` `pkt_len[3:0]` (4-bit wire encoding `L - 1`, decoded to 5-bit `1..16`), `[9:0]` `head_payload[9:0]` (RX zero-padded to `14` bits).
+- **`FLIT_SINGLE` (`2'b11`):** `[29:22]` coords, `[21:14]` `pkt_id[7:0]`, `[13:0]` `payload[13:0]` (14-bit symmetric payload).
+- **`FLIT_BODY` (`2'b01`) / `FLIT_TAIL` (`2'b10`):** `[29:22]` `pkt_id[7:0]`, `[21:0]` `payload[21:0]`.
 
-```
- 31    30 29    28 27    26 25    24 23          16 15                         0
-+--------+--------+--------+--------+--------------+-----------------------------+
-| dest_x | dest_y | src_x  | src_y  |    pkt_id    |           payload           |
-| (2 b)  | (2 b)  | (2 b)  | (2 b)  |    (8 b)     |           (16 b)            |
-+--------+--------+--------+--------+--------------+-----------------------------+
-```
+### Interface Semantics & Legacy Compatibility
+- Full endpoint signals and reset/readiness contracts are specified in [FLEXNOC_V0.3.0_M5_INTERFACE_CONTRACTS.md](docs/architecture/FLEXNOC_V0.3.0_M5_INTERFACE_CONTRACTS.md).
+- **`tx_done` vs. Delivery:** `tx_done` pulses for 1 cycle upon local `in_local` handoff of `FLIT_SINGLE` or real `FLIT_TAIL`; it signals local router injection completion, not remote destination receipt.
+- **`mesh_ready` vs. `system_init_done`:** `mesh_ready` preserves M4 router quiescence (`rst_n && (&r_router_ready_all)`), while `system_init_done` latches HIGH on cycle 2 post-reset and persists during active traffic.
+- **v0.2.0 Compatibility:** Legacy single-flit modules (`mesh_top` with default `MULTI_FLIT_ENABLE=1'b0`) and all 8 legacy M1–M4 regression suites remain intact and passing. New multi-flit NI integration (`mesh_ni_top`) is additive.
 
-### Ready/Valid Transfer Contract
-- **Transfer Condition**: A transfer occurs on the rising clock edge if and only if `valid && ready`.
-- **Data Stability**: When `valid` is HIGH and `ready` is LOW, the sender holds `valid` and preserves `data` without alteration.
-- **Buffer Decoupling**: Ingress `push_ready` depends strictly on local FIFO capacity (`!full`), eliminating multi-hop combinational ready ripple.
+---
+
+## 3. Supported Configurations
+
+| Configuration | Functional Verification | Elaboration & Lint | Synthesis (Generic) | Notes |
+|---|---|---|---|---|
+| **2×2 (`mesh_ni_top`)** | `tb_system_2x2_v03` (`3,811` checks, fixed seed) | `iverilog` + Verilator (`0` warn) | `7,389` cells / `6,837` bits | All 12 directed pairs + loopback |
+| **4×4 (`mesh_ni_top`)** | `tb_system_4x4_v03` (`40,340` checks, 3 seeds) | `iverilog` + Verilator (`0` warn) | `29,541` cells / `27,345` bits | 240 directed pairs, 6-hop XY, 16-src |
+| **3×2 (`mesh_ni_top`)** | Not functionally verified | `iverilog` + Verilator (`0` warn) | `11,081` cells / `10,255` bits | Structural/lint/synthesis only |
+
+- **Constraints:** `mesh_ni_top` enforces `MESH_WIDTH >= 2 && MESH_HEIGHT >= 2` (1×1 excluded), and canonical 2-bit wire coordinates limit supported grids to $\le 4\times 4$.
 
 ---
 
 ## 4. Repository Structure
 
-```
-flexnoc/
-├── Makefile                        # Command interface (make lint, test, synth, etc.)
-├── README.md                       # Main technical project document
-├── LICENSE                         # Open-source MIT license
-├── pyproject.toml                  # Python build metadata
-├── configs/                        # Simulation & topology configurations
-│   ├── mesh_2x2.yaml
-│   ├── mesh_4x4.yaml
-│   ├── traffic_uniform.yaml
-│   └── traffic_hotspot.yaml
-├── docs/                           # Engineering specifications & reports
-│   ├── architecture.md             # Microarchitecture & switch design
-│   ├── packet-format.md            # Protocol & field layout specification
-│   ├── development-roadmap.md      # Milestones & exit criteria
-│   ├── verification-plan.md        # Test plan, invariants, and monitors
-│   ├── verification-results.md     # Empirical regression test evidence
-│   ├── performance-methodology.md  # Latency/throughput measurement methodology
-│   ├── synthesis-methodology.md    # Gate counts & synthesis methodology
-│   ├── limitations.md              # Technical assumptions & scope bounds
-│   ├── architecture/               # Forward-looking v0.3.0 multi-flit specifications
-│   └── releases/                   # Formal release notes
-├── rtl/                            # Synthesizable SystemVerilog RTL
-│   ├── common/flexnoc_pkg.sv       # Global parameters, types, helper functions
-│   ├── fifo/input_fifo.sv          # Synchronous FWFT input queue
-│   ├── routing/route_compute.sv    # Combinational dimension-order XY router
-│   ├── arbitration/round_robin_arbiter.sv # Starvation-free output arbiter
-│   ├── switch/crossbar_switch.sv   # Non-blocking 5x5 crossbar switch
-│   ├── router/flexnoc_router.sv    # Integrated 5-port router entity
-│   └── network/mesh_top.sv         # Configurable 2D mesh grid
-├── tb/                             # Self-checking testbenches
-│   ├── unit/                       # Unit testbenches (FIFO, route, arbiter, switch)
-│   ├── router/                     # Single-router integration testbench
-│   ├── mesh/                       # 2x2 and 4x4 mesh integration testbenches
-│   └── traffic/                    # Cycle-accurate performance harness
-├── scripts/                        # Automated toolchain scripts
-│   ├── check_environment.py        # EDA tool availability inspector
-│   ├── run_lint.py                 # Verilator lint runner (-Wall)
-│   ├── run_regression.py           # Automated regression runner
-│   ├── run_experiments.py          # Multi-workload benchmark sweeps
-│   └── run_synthesis.py            # Yosys synthesis automation
-├── tests/                          # Toolchain and benchmark runner unit tests
-│   └── test_run_experiments.py    # Runner error-handling and schema validation
-└── results/                        # Generated reports, metrics (JSON/CSV)
+```text
+FlexNoC/
+├── Makefile                        # env, lint, test-unit, test-router, test-mesh, test-python, test, synth, validate
+├── CHANGELOG.md                    # Release changelog (v0.1.0, v0.2.0, v0.3.0 candidate)
+├── README.md                       # Project overview and quick-start guide
+├── pyproject.toml                  # Python project metadata
+├── rtl/
+│   ├── common/flexnoc_pkg.sv       # Canonical 32-bit flit types, encodings, helpers
+│   ├── fifo/input_fifo.sv          # Synchronous FWFT queue
+│   ├── routing/route_compute.sv    # X-first XY route computation
+│   ├── arbitration/                # round_robin_arbiter.sv, output_reservation_controller.sv
+│   ├── switch/crossbar_switch.sv   # 5x5 crossbar switch
+│   ├── router/                     # flexnoc_router.sv, ingress_port_controller.sv
+│   ├── ni/                         # tx_pkt_buffer.sv, tx_skid_buffer.sv, flexnoc_ni.sv
+│   └── network/                    # mesh_top.sv, mesh_ni_top.sv
+├── tb/                             # M1-M4 + M5 unit (C1-C4) and system (C5-B 2x2, C5-C 4x4) testbenches
+├── scripts/                        # check_environment.py, run_regression.py, run_lint.py, run_synthesis.py, run_experiments.py
+├── tests/                          # Python unit tests (66 total across 3 test modules)
+├── docs/architecture/              # M5 specifications, traceability, implementation reports, independent reviews
+├── docs/releases/                  # Release notes and v0.3.0 release preparation artifacts
+└── results/
+    ├── synthesis_summary.json      # Tracked historical baseline evidence (preserved unchanged)
+    └── synthesis/                  # Current generated synthesis artifacts (git-ignored)
 ```
 
 ---
 
-## 5. Quick-Start Guide
+## 5. Quick-Start & Reproducibility Commands
 
 ### Prerequisites
-- Python 3.9+
+- Python 3.9+ (`pyyaml` for CI/config parsing if used)
 - Icarus Verilog (`iverilog`, `vvp`)
-- Verilator (optional, for lint checks)
-- Yosys (optional, for logic synthesis)
+- Verilator (`verilator_bin` / `verilator`)
+- Yosys (`yosys` `0.70+219` tested locally)
+- GNU Make (`make`)
 
-### Quick Commands
+### Standard Validation Commands (Run from Repo Root)
 
 ```bash
-# 1. Inspect environment and toolchain
-make env
+# Full local validation (lint + python tests + 14-suite regression + 11-target synthesis)
+make validate
 
-# 2. Run Verilator lint check on all RTL
-make lint
+# Individual Makefile targets
+make env          # Check EDA toolchain availability
+make lint         # Verilator --lint-only -Wall across 5 configurations
+make test-python  # Python unittest suite (66 tests)
+make test         # Full 14-suite / 16-execution HDL regression
+make synth        # Yosys 11-target generic synthesis & register-bit accounting
 
-# 3. Run all unit testbenches
-make test-unit
-
-# 4. Run single router integration tests
-make test-router
-
-# 5. Run 2x2 and 4x4 mesh integration tests
-make test-mesh
-
-# 6. Run full automated regression suite
-make test
-
-# 7. Run benchmark runner unit tests
-python -m unittest discover tests
-
-# 8. Run Yosys synthesis sweeps
-make synth
-
-# 9. Run performance benchmark sweeps
-make benchmark
+# Direct Python equivalents
+python scripts/run_lint.py
+python -m unittest discover -s tests -v
+python scripts/run_regression.py all
+python scripts/run_synthesis.py
 ```
 
+- **Exit Codes:** All runners return `0` only when all selected checks/targets succeed and return nonzero (`1`) on any compile, simulation, lint, timeout, or parsing failure.
+- **Synthesis Artifact Separation:** Current synthesis metrics are written to `results/synthesis/synthesis_summary.json` (git-ignored), leaving the tracked historical `results/synthesis_summary.json` (`SHA256: 73e7a633c0ba5e05c1934cbee7e4a30f88195117cd014359380f9fe7163c3548`) unmodified.
+
 ---
 
-## 6. Verification Results
+## 6. Verification & Generic Resource Evidence
 
-Full automated regression test evidence:
+### Local Validation Baseline (`make validate`, exit `0`)
+- **HDL Regression (`run_regression.py all`):** **14/14** logical suites (`8` legacy M1–M4 + `6` M5), **16/16** simulation executions (including C5-C seeds `c5c42026`, `11223344`, `deadbeef`), and **78,342** M5 passing check evaluations (`34,191` C1–C4 unit + `3,811` C5-B 2×2 + `40,340` C5-C 4×4). Check evaluations are dynamically executed simulation checks, not unique assertions or code-coverage percentages.
+- **Verilator Lint (`run_lint.py`):** **5/5** configurations passed (`mesh_top`, `flexnoc_ni`, `mesh_ni_top_2x2`, `mesh_ni_top_4x4`, `mesh_ni_top_3x2`) with zero warnings and zero errors.
+- **Python Automation Tests (`unittest`):** **66/66** passed (`34` benchmark + `17` regression/lint + `15` synthesis).
+- **Traceability:** Grouped requirement classifications are consolidated in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md), while all 34 individual `TC-NI-01`–`TC-NI-34` scenario mappings reside in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md).
 
-| Test Suite | Scope | Checks | Status | Duration |
-| :--- | :--- | :---: | :---: | :---: |
-| `tb_input_fifo` | Synchronous FWFT buffer | 28 | **PASS** | 0.03s |
-| `tb_route_compute` | XY Routing (256 coordinate pairs) | 770 | **PASS** | 0.03s |
-| `tb_round_robin_arbiter` | Starvation-free priority arbiter | 116 | **PASS** | 0.03s |
-| `tb_crossbar_switch` | 5x5 Crossbar switch | 35 | **PASS** | 0.03s |
-| `tb_flexnoc_router` | 5-Port Router Core (Protocol & Reset stress) | 97 | **PASS** | 0.04s |
-| `tb_mesh_2x2` | 2x2 Network (12 directed flows) | 125 | **PASS** | 0.07s |
-| `tb_mesh_4x4` | 4x4 Network (256 all-pairs, 16 concurrent injections) | 2,297 | **PASS** | 0.85s |
-| `tb_scoreboard_fault_injection` | Scoreboard Fault-Injection (4 failure modes) | 4 | **PASS** | 0.04s |
-| **Total** | | **3,472** | **100% PASS** | **~1.1s** |
+### Generic Synthesis Summary (`Yosys 0.70+219`, `proc; opt; check -assert`)
+
+| Configuration | Generic Cells | Sequential Instances | Register Bits |
+|---|---:|---:|---:|
+| **Standalone NI (`flexnoc_ni`)** | 379 | 44 | 784 |
+| **Integrated 2×2 (`mesh_ni_top`)** | 7,389 | 557 | 6,837 |
+| **Integrated 3×2 (`mesh_ni_top`)** | 11,081 | 835 | 10,255 |
+| **Integrated 4×4 (`mesh_ni_top`)** | 29,541 | 2,225 | 27,345 |
 
 > [!NOTE]
-> Assertion counts reflect dynamically evaluated self-checking assertions and protocol invariant checks within the simulation regression suite. They are distinct from functional/code coverage metrics (such as line, branch, or toggle coverage).
+> These are unmapped generic RTLIL measurements (`0` abstract memories, `0` latches at `proc; opt; check -assert`), not physical FPGA LUT/FF/BRAM utilization, timing closure (`Fmax`), ASIC area, or power. After an additional `flatten; opt` pass, perimeter tie-offs prune unused boundary router ports, yielding `5,541` (`2x2`) and `24,753` (`4x4`) register bits.
+
+### Performance & Benchmark Context
+- Historical `v0.2.0` single-flit 4×4 benchmark sweeps (`24` points, `0.00%` loss) are documented in [docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md](docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md); they characterize the legacy `v0.2.0` single-flit `mesh_top`, not the `v0.3.0` NI+Mesh system.
+- `v0.3.0` functional cycle traces show uncontended end-to-end delivery of `20` cycles (`0->3`, $H=2$, $L=8$ in 2×2) and `31` cycles (`0->15`, $H=6$, $L=8$ in 4×4). Hardware `Fmax`, sustainable throughput, and power remain unmeasured.
 
 ---
 
-## 7. Performance Benchmark Results (4x4 Mesh — All 24 Empirical Points)
+## 7. Known Limitations & Documentation Links
 
-Measured across all 24 empirical load points using `scripts/run_experiments.py` (16 nodes, 100 MHz, 350 flits injected per point, 2,000-cycle bounded drain):
-
-| Workload | Offered Rate (%) | Aggregate Throughput (flits/cyc) | Avg Latency (cyc) | p50 Latency | p95 Latency | p99 Latency | Packet Loss |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Uniform Random** | 5% | 0.7447 | 4.81 | 5 | 7 | 8 | **0.00%** |
-| **Uniform Random** | 10% | 1.4768 | 4.83 | 5 | 7 | 8 | **0.00%** |
-| **Uniform Random** | 15% | 2.2581 | 4.95 | 5 | 7 | 8 | **0.00%** |
-| **Uniform Random** | 20% | 3.0702 | 4.91 | 5 | 7 | 9 | **0.00%** |
-| **Uniform Random** | 25% | 3.4653 | 4.86 | 5 | 7 | 9 | **0.00%** |
-| **Uniform Random** | 30% | 4.6053 | 5.07 | 5 | 8 | 9 | **0.00%** |
-| **Uniform Random** | 40% | 5.4688 | 5.55 | 5 | 9 | 13 | **0.00%** |
-| **Uniform Random** | 50% | 6.3636 | 5.66 | 5 | 10 | 12 | **0.00%** |
-| **Hotspot (30% to N0)** | 5% | 0.7495 | 4.97 | 5 | 8 | 8 | **0.00%** |
-| **Hotspot (30% to N0)** | 10% | 1.4894 | 5.02 | 5 | 8 | 9 | **0.00%** |
-| **Hotspot (30% to N0)** | 15% | 2.2013 | 6.93 | 5 | 22 | 32 | **0.00%** |
-| **Hotspot (30% to N0)** | 20% | 2.6316 | 10.25 | 6 | 39 | 51 | **0.00%** |
-| **Hotspot (30% to N0)** | 25% | 2.6316 | 11.98 | 6 | 38 | 55 | **0.00%** |
-| **Hotspot (30% to N0)** | 30% | 2.9412 | 13.62 | 6 | 53 | 59 | **0.00%** |
-| **Hotspot (30% to N0)** | 40% | 2.5000 | 26.75 | 9 | 100 | 110 | **0.00%** |
-| **Hotspot (30% to N0)** | 50% | 3.0973 | 21.55 | 8 | 76 | 89 | **0.00%** |
-| **Neighbor (1-hop)** | 5% | 0.7447 | 3.01 | 3 | 3 | 4 | **0.00%** |
-| **Neighbor (1-hop)** | 10% | 1.4957 | 3.03 | 3 | 3 | 4 | **0.00%** |
-| **Neighbor (1-hop)** | 15% | 2.3026 | 3.07 | 3 | 4 | 5 | **0.00%** |
-| **Neighbor (1-hop)** | 20% | 3.1250 | 3.09 | 3 | 4 | 4 | **0.00%** |
-| **Neighbor (1-hop)** | 25% | 3.5354 | 3.13 | 3 | 4 | 5 | **0.00%** |
-| **Neighbor (1-hop)** | 30% | 4.7945 | 3.17 | 3 | 4 | 5 | **0.00%** |
-| **Neighbor (1-hop)** | 40% | 5.8333 | 3.25 | 3 | 4 | 6 | **0.00%** |
-| **Neighbor (1-hop)** | 50% | 6.2500 | 3.60 | 3 | 6 | 9 | **0.00%** |
-
-*All 24 empirical sweep points achieved **0.00% packet loss** with zero deadlocks observed under standard endpoint liveness assumptions. In the Hotspot Contention workload, the destination-selection rule assigns Node 0 with 30% probability per generation trial (permitting local loopback when the source is Node 0), while the remaining 70% branch strictly excludes the source node ($dst \ne src$). For full breakdown, see [docs/performance-methodology.md](docs/performance-methodology.md) and [docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md](docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md).*
+- **Coordinate & Dimension Bounds:** Canonical 2-bit coordinates limit grids to $\le 4\times 4$; `mesh_ni_top` requires $\ge 2\times 2$; packet lengths are bounded to `1`–`16` flits.
+- **Residual Non-Blocking Findings:** Six open non-blocking unit/testbench items (`F-C1-01`, `F-C3-01`, `F-C4-01` `wire_len==0` corrupted-HEAD guard, `F-C4-02`, `F-C5B-02`, `F-C5B-03`) and mitigated legacy `$finish(1)` behavior (`F-P5B-01`); see the complete register in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md) and [FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md](docs/architecture/FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md).
+- **Hosted CI Pending:** Local validation (`make validate`) passes cleanly, but hosted GitHub Actions execution on `ubuntu-latest` (including Ubuntu `apt-get` Yosys compatibility and `run_experiments.py`) has not yet been run and is required before `v0.3.0` release publication.
 
 ---
 
-## 8. Logic Synthesis Evaluation (Yosys)
-
-Generic logic gate and register counts reported by Yosys (version 0.70+219):
-
-| Module / Entity | Total Cells | Flip-Flops | MUXes | Logic & Arith Gates |
-| :--- | :---: | :---: | :---: | :---: |
-| `input_fifo` | 36 | 13 | 4 | 19 |
-| `round_robin_arbiter` | 24 | 3 | 6 | 15 |
-| `flexnoc_router` (5-port) | 515 | 81 | 185 | 249 |
-| `mesh_top` ($2\times 2$) | 2,064 | 276 | 700 | 1,088 |
-| `mesh_top` ($4\times 4$) | 8,256 | 1,056 | 2,800 | 4,400 |
-
-> [!NOTE]
-> Cell and gate counts are generic unmapped logic primitives produced by Yosys elaboration for structural auditing; they do not represent physical post-layout PPA (power, performance, area) on commercial foundry PDKs or FPGA target families.
-
----
-
-## 9. Limitations & Future Roadmap
-
-- **Single-Flit Scope**: Version 1 baseline implements fixed-width single-flit packets. Multi-flit packet support (with header/body/tail markers and packet-level arbiter locking) is defined in `docs/packet-format.md` for subsequent milestones.
-- **Virtual Channels**: Single physical channel per link. Virtual channel allocators are planned for Milestone v0.6.
-- **Physical Implementation**: Generic gate synthesis verified with Yosys. Technology mapping to commercial foundry PDKs or FPGA bitstream generation remains target-dependent.
-
-See [docs/limitations.md](docs/limitations.md) and [docs/development-roadmap.md](docs/development-roadmap.md) for detailed analysis.
-
----
-
-## 10. License
+## 8. License
 
 FlexNoC is released under the [MIT License](LICENSE).
