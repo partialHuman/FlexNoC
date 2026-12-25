@@ -134,30 +134,38 @@ module output_reservation_controller #(
             comb_has_flit    = 1'b0;
             out_valid        = 1'b0;
             active_flit_type = flexnoc_pkg::FLIT_HEAD;
-        end else if (!output_locked) begin
-            // Unlocked: Driven by arbiter grant
-            grant            = arb_grant;
-            grant_valid      = arb_grant_valid;
-            grant_idx        = arb_grant_idx;
-            comb_active_idx  = arb_grant_idx;
-            comb_has_flit    = arb_grant_valid;
-            out_valid        = grant_valid;
-            active_flit_type = flit_type_arr[comb_active_idx];
         end else begin
-            // Locked: Forced strictly to locked_owner if owner has an active flit
-            comb_active_idx  = locked_owner;
-            comb_has_flit    = req[locked_owner];
-            if (comb_has_flit) begin
-                grant       = (NUM_INPUTS'(1'b1) << locked_owner);
-                grant_valid = 1'b1;
+            if (!output_locked) begin
+                // Unlocked: Driven by arbiter grant
+                grant            = arb_grant;
+                grant_valid      = arb_grant_valid;
+                grant_idx        = arb_grant_idx;
+                comb_active_idx  = arb_grant_idx;
+                comb_has_flit    = arb_grant_valid;
+                out_valid        = grant_valid;
             end else begin
-                // Intra-packet bubble (owner FIFO temporarily empty): suppress grant
-                grant       = '0;
-                grant_valid = 1'b0;
+                // Locked: Forced strictly to locked_owner if owner has an active flit
+                comb_active_idx  = locked_owner;
+                comb_has_flit    = req[locked_owner];
+                if (comb_has_flit) begin
+                    grant       = (NUM_INPUTS'(1'b1) << locked_owner);
+                    grant_valid = 1'b1;
+                end else begin
+                    // Intra-packet bubble (owner FIFO temporarily empty): suppress grant
+                    grant       = '0;
+                    grant_valid = 1'b0;
+                end
+                grant_idx        = locked_owner;
+                out_valid        = grant_valid;
             end
-            grant_idx        = locked_owner;
-            out_valid        = grant_valid;
-            active_flit_type = flit_type_arr[comb_active_idx];
+
+            // Select active flit type with explicit enum cast for Icarus Verilog 12.0 compatibility
+            active_flit_type = flexnoc_pkg::FLIT_HEAD;
+            for (int i = 0; i < int'(NUM_INPUTS); i++) begin
+                if (i == int'(comb_active_idx)) begin
+                    active_flit_type = flexnoc_pkg::flit_type_e'(in_flit_type[(i * 2) +: 2]);
+                end
+            end
         end
     end
 
