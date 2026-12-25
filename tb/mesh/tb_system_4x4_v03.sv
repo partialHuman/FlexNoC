@@ -265,14 +265,13 @@ module tb_system_4x4_v03;
         logic [7:0] cand;
         ok  = 1'b0;
         pid = 8'd0;
-        for (int k = 0; k < 256; k++) begin
+        for (int k = 0; (k < 256) && !ok; k++) begin
             cand = next_pid[dst] + 8'(k);
             if (!pid_reserved[dst][cand] && !exp_valid[dst][cand]) begin
                 pid_reserved[dst][cand] = 1'b1;
                 next_pid[dst]           = cand + 8'd1;
                 pid                     = cand;
                 ok                      = 1'b1;
-                return;
             end
         end
     endtask
