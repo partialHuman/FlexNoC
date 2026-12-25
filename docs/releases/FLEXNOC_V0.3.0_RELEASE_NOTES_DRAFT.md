@@ -1,8 +1,7 @@
-# FlexNoC v0.3.0 — Multi-Flit Network Interfaces and Integrated Mesh Verification
+# FlexNoC v0.3.0 — Release Notes
 
 > [!NOTE]
-> **PUBLICATION-READY DRAFT — STABLE RELEASE NOT YET AUTHORIZED**
-> FlexNoC `v0.3.0` has completed local and hosted engineering acceptance ([RC3 hosted CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). Final documentation review, stable tagging (`v0.3.0`), and GitHub Release publication remain pending separate authorization. **`v0.2.0` remains the latest published stable release.**
+> **Engineering Acceptance:** FlexNoC `v0.3.0` introduces multi-flit (`1`–`16` flit) wormhole packet transport and integrated Network Interfaces. Its engineering baseline has completed local and hosted verification ([RC3 hosted CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). Publication metadata (release date, final commit SHA, and final CI links) is recorded on the GitHub Release.
 
 ---
 

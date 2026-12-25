@@ -1,13 +1,13 @@
 # FlexNoC: Configurable Network-on-Chip IP for Multicore SoCs
 
-[![CI (`main` / v0.2.0)](https://github.com/partialHuman/FlexNoC/actions/workflows/ci.yml/badge.svg)](https://github.com/partialHuman/FlexNoC/actions)
+[![CI (`main`)](https://github.com/partialHuman/FlexNoC/actions/workflows/ci.yml/badge.svg)](https://github.com/partialHuman/FlexNoC/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![SystemVerilog](https://img.shields.io/badge/Language-SystemVerilog-purple.svg)](rtl/)
 [![Lint: Verilator Clean](https://img.shields.io/badge/Lint-Verilator%20Clean-brightgreen.svg)](scripts/run_lint.py)
 [![Regression](https://img.shields.io/badge/Regression-100%25%20Passing-success.svg)](scripts/run_regression.py)
 
 > [!NOTE]
-> **Release Status (`v0.3.0`):** FlexNoC `v0.3.0` has completed local and hosted engineering acceptance ([RC3 hosted CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). The release is pending final documentation review and stable publication; **`v0.2.0` remains the latest published stable release**.
+> **FlexNoC `v0.3.0`:** Introduces multi-flit (`1`–`16` flit) wormhole packet transport, packet-aware 5-port routers, and integrated Network Interfaces (`flexnoc_ni` / `mesh_ni_top`) on top of the `v0.2.0` single-flit baseline. Its engineering baseline has completed local and hosted verification ([RC3 CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`).
 
 **FlexNoC** is a standalone, parameterizable, packet-switched Network-on-Chip (NoC) hardware IP core implemented in synthesizable SystemVerilog. Designed for on-chip communication across multicore processors, distributed accelerators, and memory tiles, FlexNoC combines deterministic X-first XY dimension-order routing, starvation-free round-robin arbitration with per-packet output reservation, and credit-less ready/valid flow control.
 
@@ -134,7 +134,7 @@ python scripts/run_synthesis.py
 - **Traceability:** Grouped requirement classifications are consolidated in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md), while all 34 individual `TC-NI-01`–`TC-NI-34` scenario mappings reside in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md).
 
 ### Hosted CI Validation ([Run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `release/v0.3.0-rc3`)
-- **Tested Candidate:** `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc` (Ubuntu 26.04, Python `3.11.18`, Icarus Verilog `12.0` stable, Verilator `5.032`, Yosys `0.52`, GNU Make `4.4.1`). Note: this documentation revision has not yet re-run hosted CI.
+- **Tested Candidate:** `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc` (Ubuntu 26.04, Python `3.11.18`, Icarus Verilog `12.0` stable, Verilator `5.032`, Yosys `0.52`, GNU Make `4.4.1`). Final publication-revision CI status is tracked externally on the GitHub Actions workflow page and release notes.
 - **Outcomes:** **9/9** primary workflow steps passed — **66/66** Python tests, **5/5** Verilator lint configs (`0` warn/err), **14/14** HDL suites (**16/16** executions on native Icarus `12.0`), **11/11** Yosys `0.52` synthesis targets, and **24/24** legacy benchmark points (`0.00%` loss). Passing-run per-suite stdout is suppressed by `run_regression.py`; exact `78,342` check counts are from the local baseline above.
 
 ### Generic Synthesis Summary (`proc; opt; check -assert`)

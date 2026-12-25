@@ -2,9 +2,9 @@
 
 All notable changes to FlexNoC are documented in this file.
 
-## [Unreleased] — v0.3.0
+## [0.3.0]
 
-> **Status:** Local and hosted engineering acceptance complete ([RC3 CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). Pending final documentation review and separately authorized stable `v0.3.0` publication. Latest published stable release remains **`v0.2.0`**.
+> **Engineering Acceptance:** Local and hosted engineering acceptance completed ([RC3 CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). Release publication date is recorded on the GitHub Release.
 
 ### Added
 - **Multi-Flit Framing (`rtl/common/flexnoc_pkg.sv`):** Canonical 32-bit `FLIT_HEAD` (`2'b00`), `FLIT_BODY` (`2'b01`), `FLIT_TAIL` (`2'b10`), and `FLIT_SINGLE` (`2'b11`) encodings supporting `1`–`16` flit packets (`4`-bit wire length `L-1`, `5`-bit decoded length).
