@@ -2,9 +2,9 @@
 
 All notable changes to FlexNoC are documented in this file.
 
-## [Unreleased] — v0.3.0 candidate
+## [Unreleased] — v0.3.0
 
-> **Status:** Local M5 implementation and validation complete; **hosted GitHub Actions Ubuntu CI pending** prior to release tagging/publication.
+> **Status:** Local and hosted engineering acceptance complete ([RC3 CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). Pending final documentation review and separately authorized stable `v0.3.0` publication. Latest published stable release remains **`v0.2.0`**.
 
 ### Added
 - **Multi-Flit Framing (`rtl/common/flexnoc_pkg.sv`):** Canonical 32-bit `FLIT_HEAD` (`2'b00`), `FLIT_BODY` (`2'b01`), `FLIT_TAIL` (`2'b10`), and `FLIT_SINGLE` (`2'b11`) encodings supporting `1`–`16` flit packets (`4`-bit wire length `L-1`, `5`-bit decoded length).
@@ -24,13 +24,23 @@ All notable changes to FlexNoC are documented in this file.
 - **Makefile & CI (`Makefile`, `.github/workflows/ci.yml`, `.gitignore`):** Added `make test-python`, `make validate`, CI Python unittest step, `timeout-minutes: 15`, and `results/synthesis/` ignore isolation.
 
 ### Fixed
+- **Python Cross-Platform Test Portability (`tests/test_run_regression_and_lint.py`, `tests/test_run_synthesis.py`):** Patched `os.pathsep` consistently alongside `os.name` in simulated Windows PATH tests so unit tests pass on both Windows and Linux (`66/66` on hosted Ubuntu).
+- **Icarus Verilog 12.0 ORC Compatibility (`rtl/arbitration/output_reservation_controller.sv`):** Replaced dynamically indexed reads from unpacked `flit_type_arr` with explicit `flexnoc_pkg::flit_type_e'(in_flit_type[(i * 2) +: 2])` selection (`179` proven formal equivalence obligations across 3 parameterizations; `0` unproven).
+- **Portable Allocator Control Flow (`tb/mesh/tb_system_4x4_v03.sv`):** Replaced `return;` inside task `alloc_pid` with a structured `(k < 256) && !ok` loop guard (`266/266` differential checks; compiles and passes all 3 seeds on native Icarus Verilog `12.0`).
 - **`F-C5B-01`:** Replaced `$finish(1)` with `$fatal(1, ...)` on terminal failure paths in `tb/mesh/tb_system_2x2_v03.sv` so `vvp` and `run_regression.py` propagate nonzero exit status.
 - **`F-C5D-02` & `F-R3-03`:** Resolved synthesis regex deficiencies and delivered width-aware generic register-bit measurements (`flexnoc_ni`: `784` bits; `2x2`: `6,837` bits; `4x4`: `27,345` bits).
 - **`F-P5BR-01`, `F-P5BR-02`, `F-P5CR-01`, `F-P5CR-02`:** Resolved Windows PATH separator issues, added explicit lint timeout test coverage, and isolated generated synthesis artifacts from tracked historical `results/synthesis_summary.json`.
 
+### Verification
+- **Local (`make validate`, Windows):** `66/66` Python tests, `5/5` Verilator lint configs (`0` warn/err), `14/14` HDL suites (`16/16` executions, **78,342** M5 passing check evaluations), and `11/11` Yosys `0.70+219` synthesis targets (`0` mem, `0` latches).
+- **Hosted (`ubuntu-26.04`, [Run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482)):** `9/9` primary workflow steps passed — `66/66` Python tests, `5/5` lint configs, `14/14` HDL suites (`16/16` executions on native Icarus Verilog `12.0`), `11/11` Yosys `0.52` synthesis targets, and `24/24` legacy benchmark points (`0.00%` loss).
+
+### Compatibility
+- Legacy single-flit modules (`mesh_top` default `MULTI_FLIT_ENABLE=1'b0`) and all 8 M1–M4 regression suites remain intact and passing. Compatibility claims apply only to the tested toolchains (Ubuntu `26.04` / Icarus `12.0` / Verilator `5.032` / Yosys `0.52` / Python `3.11.18`, and Windows / Icarus `14.0` devel / Verilator `5.053` / Yosys `0.70+219` / Python `3.14.7`).
+
 ### Known Limitations
-- Canonical 2-bit coordinates limit grids to $\le 4\times 4$; `mesh_ni_top` enforces $\ge 2\times 2$; `3x2` is structurally/lint/synthesis verified only; hosted GitHub Actions Ubuntu CI remains pending prior to `v0.3.0` publication.
-- Six non-blocking unit/testbench findings (`F-C1-01`, `F-C3-01`, `F-C4-01`, `F-C4-02`, `F-C5B-02`, `F-C5B-03`) and mitigated legacy `$finish(1)` behavior (`F-P5B-01`) remain documented.
+- Canonical 2-bit coordinates limit grids to $\le 4\times 4$; `mesh_ni_top` enforces $\ge 2\times 2$; `3x2` is structurally/lint/synthesis verified only; exhaustive malformed-packet recovery, physical FPGA/ASIC PPA/timing closure, and multi-flit NI performance characterization are not established.
+- Accepted non-blocking unit/testbench items (`F-C1-01`, `F-C3-01`, `F-C4-01`, `F-C4-02`, `F-C5B-02`, `F-C5B-03`), mitigated legacy `$finish(1)` behavior (`F-P5B-01`), and mitigated raw ORC unit exit-zero behavior (`F-R3E-02`) remain documented.
 
 ---
 
