@@ -1,13 +1,13 @@
 # FlexNoC: Configurable Network-on-Chip IP for Multicore SoCs
 
-[![CI](https://github.com/partialHuman/FlexNoC/actions/workflows/ci.yml/badge.svg)](https://github.com/partialHuman/FlexNoC/actions)
+[![CI (`main` / v0.2.0)](https://github.com/partialHuman/FlexNoC/actions/workflows/ci.yml/badge.svg)](https://github.com/partialHuman/FlexNoC/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![SystemVerilog](https://img.shields.io/badge/Language-SystemVerilog-purple.svg)](rtl/)
 [![Lint: Verilator Clean](https://img.shields.io/badge/Lint-Verilator%20Clean-brightgreen.svg)](scripts/run_lint.py)
 [![Regression](https://img.shields.io/badge/Regression-100%25%20Passing-success.svg)](scripts/run_regression.py)
 
 > [!NOTE]
-> **Release Candidate Status (`v0.3.0-rc`):** This branch (`planning/v0.3.0-implementation-readiness`) holds the **FlexNoC v0.3.0 release candidate**, extending the stable **`v0.2.0`** baseline with multi-flit (`1`–`16` flit) routing, packet-aware routers, and endpoint Network Interfaces (`flexnoc_ni` / `mesh_ni_top`). All local verification, lint, synthesis, and Python automation checks pass; **hosted GitHub Actions Ubuntu CI execution remains pending** prior to stable `v0.3.0` publication.
+> **Release Status (`v0.3.0`):** FlexNoC `v0.3.0` has completed local and hosted engineering acceptance ([RC3 hosted CI run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc`). The release is pending final documentation review and stable publication; **`v0.2.0` remains the latest published stable release**.
 
 **FlexNoC** is a standalone, parameterizable, packet-switched Network-on-Chip (NoC) hardware IP core implemented in synthesizable SystemVerilog. Designed for on-chip communication across multicore processors, distributed accelerators, and memory tiles, FlexNoC combines deterministic X-first XY dimension-order routing, starvation-free round-robin arbitration with per-packet output reservation, and credit-less ready/valid flow control.
 
@@ -53,9 +53,9 @@ flowchart LR
 
 | Configuration | Functional Verification | Elaboration & Lint | Synthesis (Generic) | Notes |
 |---|---|---|---|---|
-| **2×2 (`mesh_ni_top`)** | `tb_system_2x2_v03` (`3,811` checks, fixed seed) | `iverilog` + Verilator (`0` warn) | `7,389` cells / `6,837` bits | All 12 directed pairs + loopback |
-| **4×4 (`mesh_ni_top`)** | `tb_system_4x4_v03` (`40,340` checks, 3 seeds) | `iverilog` + Verilator (`0` warn) | `29,541` cells / `27,345` bits | 240 directed pairs, 6-hop XY, 16-src |
-| **3×2 (`mesh_ni_top`)** | Not functionally verified | `iverilog` + Verilator (`0` warn) | `11,081` cells / `10,255` bits | Structural/lint/synthesis only |
+| **2×2 (`mesh_ni_top`)** | `tb_system_2x2_v03` (`3,811` checks, fixed seed) | `iverilog` + Verilator (`0` warn) | `7,369` cells / `6,837` bits | All 12 directed pairs + loopback |
+| **4×4 (`mesh_ni_top`)** | `tb_system_4x4_v03` (`40,340` checks, 3 seeds) | `iverilog` + Verilator (`0` warn) | `29,461` cells / `27,345` bits | 240 directed pairs, 6-hop XY, 16-src |
+| **3×2 (`mesh_ni_top`)** | Not functionally verified | `iverilog` + Verilator (`0` warn) | `11,051` cells / `10,255` bits | Structural/lint/synthesis only |
 
 - **Constraints:** `mesh_ni_top` enforces `MESH_WIDTH >= 2 && MESH_HEIGHT >= 2` (1×1 excluded), and canonical 2-bit wire coordinates limit supported grids to $\le 4\times 4$.
 
@@ -128,33 +128,38 @@ python scripts/run_synthesis.py
 
 ### Local Validation Baseline (`make validate`, exit `0`)
 - **HDL Regression (`run_regression.py all`):** **14/14** logical suites (`8` legacy M1–M4 + `6` M5), **16/16** simulation executions (including C5-C seeds `c5c42026`, `11223344`, `deadbeef`), and **78,342** M5 passing check evaluations (`34,191` C1–C4 unit + `3,811` C5-B 2×2 + `40,340` C5-C 4×4). Check evaluations are dynamically executed simulation checks, not unique assertions or code-coverage percentages.
+- **Compatibility Remediation Proofs (Separate from M5 Check Total):** **179** proven Yosys formal equivalence obligations across 3 `output_reservation_controller` parameterizations (`69` + `61` + `49`, `0` unproven) and **266** differential `alloc_pid` checks (`0` failures), plus adversarial negative controls.
 - **Verilator Lint (`run_lint.py`):** **5/5** configurations passed (`mesh_top`, `flexnoc_ni`, `mesh_ni_top_2x2`, `mesh_ni_top_4x4`, `mesh_ni_top_3x2`) with zero warnings and zero errors.
 - **Python Automation Tests (`unittest`):** **66/66** passed (`34` benchmark + `17` regression/lint + `15` synthesis).
 - **Traceability:** Grouped requirement classifications are consolidated in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md), while all 34 individual `TC-NI-01`–`TC-NI-34` scenario mappings reside in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_TRACEABILITY.md).
 
-### Generic Synthesis Summary (`Yosys 0.70+219`, `proc; opt; check -assert`)
+### Hosted CI Validation ([Run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482) on `release/v0.3.0-rc3`)
+- **Tested Candidate:** `6d85adcb82a8c7679720ce2c513f198aa3d3c7fc` (Ubuntu 26.04, Python `3.11.18`, Icarus Verilog `12.0` stable, Verilator `5.032`, Yosys `0.52`, GNU Make `4.4.1`). Note: this documentation revision has not yet re-run hosted CI.
+- **Outcomes:** **9/9** primary workflow steps passed — **66/66** Python tests, **5/5** Verilator lint configs (`0` warn/err), **14/14** HDL suites (**16/16** executions on native Icarus `12.0`), **11/11** Yosys `0.52` synthesis targets, and **24/24** legacy benchmark points (`0.00%` loss). Passing-run per-suite stdout is suppressed by `run_regression.py`; exact `78,342` check counts are from the local baseline above.
 
-| Configuration | Generic Cells | Sequential Instances | Register Bits |
-|---|---:|---:|---:|
-| **Standalone NI (`flexnoc_ni`)** | 379 | 44 | 784 |
-| **Integrated 2×2 (`mesh_ni_top`)** | 7,389 | 557 | 6,837 |
-| **Integrated 3×2 (`mesh_ni_top`)** | 11,081 | 835 | 10,255 |
-| **Integrated 4×4 (`mesh_ni_top`)** | 29,541 | 2,225 | 27,345 |
+### Generic Synthesis Summary (`proc; opt; check -assert`)
+
+| Configuration | Local Cells (`Yosys 0.70+219`) | Hosted Cells (`Yosys 0.52`) | Sequential Instances | Register Bits |
+|---|---:|---:|---:|---:|
+| **Standalone NI (`flexnoc_ni`)** | 379 | 376 | 44 | 784 |
+| **Integrated 2×2 (`mesh_ni_top`)** | 7,369 | 7,337 | 557 | 6,837 |
+| **Integrated 3×2 (`mesh_ni_top`)** | 11,051 | 11,003 | 835 | 10,255 |
+| **Integrated 4×4 (`mesh_ni_top`)** | 29,461 | 29,333 | 2,225 | 27,345 |
 
 > [!NOTE]
-> These are unmapped generic RTLIL measurements (`0` abstract memories, `0` latches at `proc; opt; check -assert`), not physical FPGA LUT/FF/BRAM utilization, timing closure (`Fmax`), ASIC area, or power. After an additional `flatten; opt` pass, perimeter tie-offs prune unused boundary router ports, yielding `5,541` (`2x2`) and `24,753` (`4x4`) register bits.
+> Local `Yosys 0.70+219` measurements serve as the primary resource reference; hosted `Yosys 0.52` measurements are from [Run `51799164482`](https://github.com/partialHuman/FlexNoC/actions/runs/51799164482). Sequential instance counts and register bits agree identically across all 11 targets (`0` abstract memories, `0` latches). The integrated generic cell deltas (`-32`, `-48`, `-128`) are consistent with `-8` cells per tile across the measured configurations. These are unmapped generic RTLIL measurements, not physical FPGA LUT/FF/BRAM utilization, timing closure (`Fmax`), ASIC area, or power.
 
 ### Performance & Benchmark Context
-- Historical `v0.2.0` single-flit 4×4 benchmark sweeps (`24` points, `0.00%` loss) are documented in [docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md](docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md); they characterize the legacy `v0.2.0` single-flit `mesh_top`, not the `v0.3.0` NI+Mesh system.
-- `v0.3.0` functional cycle traces show uncontended end-to-end delivery of `20` cycles (`0->3`, $H=2$, $L=8$ in 2×2) and `31` cycles (`0->15`, $H=6$, $L=8$ in 4×4). Hardware `Fmax`, sustainable throughput, and power remain unmeasured.
+- Hosted RC3 executed `scripts/run_experiments.py` (**24/24** legacy single-flit 4×4 benchmark points across `Uniform Random`, `Hotspot Contention`, and `Neighbor Traffic` at `5%`–`50%`, `0.00%` loss), preserving parity with [docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md](docs/releases/FLEXNOC_V0.2.0_RELEASE_NOTES.md). These characterize legacy single-flit `mesh_top`, not multi-flit NI+Mesh performance.
+- `v0.3.0` functional cycle traces show uncontended end-to-end delivery of `20` cycles (`0->3`, $H=2$, $L=8$ in 2×2) and `31` cycles (`0->15`, $H=6$, $L=8$ in 4×4). Hardware `Fmax`, sustainable multi-flit throughput, and power remain unmeasured.
 
 ---
 
 ## 7. Known Limitations & Documentation Links
 
-- **Coordinate & Dimension Bounds:** Canonical 2-bit coordinates limit grids to $\le 4\times 4$; `mesh_ni_top` requires $\ge 2\times 2$; packet lengths are bounded to `1`–`16` flits.
-- **Residual Non-Blocking Findings:** Six open non-blocking unit/testbench items (`F-C1-01`, `F-C3-01`, `F-C4-01` `wire_len==0` corrupted-HEAD guard, `F-C4-02`, `F-C5B-02`, `F-C5B-03`) and mitigated legacy `$finish(1)` behavior (`F-P5B-01`); see the complete register in [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md) and [FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md](docs/architecture/FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md).
-- **Hosted CI Pending:** Local validation (`make validate`) passes cleanly, but hosted GitHub Actions execution on `ubuntu-latest` (including Ubuntu `apt-get` Yosys compatibility and `run_experiments.py`) has not yet been run and is required before `v0.3.0` release publication.
+- **Coordinate & Dimension Bounds:** Canonical 2-bit coordinates limit grids to $\le 4\times 4$; `mesh_ni_top` requires $\ge 2\times 2$; packet lengths are bounded to `1`–`16` flits; `3x2` is structurally/lint/synthesis verified only.
+- **Engineering Scope:** Exhaustive malformed-packet recovery, physical implementation/timing/power closure, and multi-flit NI performance characterization are not established. Compatibility claims apply only to the tested toolchains.
+- **Acceptance & Validation Reports:** See [FLEXNOC_V0.3.0_R4A_INDEPENDENT_FINAL_ENGINEERING_ACCEPTANCE.md](docs/releases/FLEXNOC_V0.3.0_R4A_INDEPENDENT_FINAL_ENGINEERING_ACCEPTANCE.md), [FLEXNOC_V0.3.0_R3F_RC3_HOSTED_CI_VALIDATION_REPORT.md](docs/releases/FLEXNOC_V0.3.0_R3F_RC3_HOSTED_CI_VALIDATION_REPORT.md), [FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md](docs/architecture/FLEXNOC_V0.3.0_M5_IMPLEMENTATION_REPORT.md), and [FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md](docs/architecture/FLEXNOC_V0.3.0_INDEPENDENT_M5_COMPLETION_REVIEW.md) for full findings registers and accepted non-blocking limitations.
 
 ---
 
