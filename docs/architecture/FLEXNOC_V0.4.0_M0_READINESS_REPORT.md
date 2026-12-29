@@ -14,7 +14,7 @@ The compact **FlexNoC v0.4.0 M0 Implementation Readiness Package** (`6` planning
 
 Key independently confirmed results on the exact `v0.3.0` (`93c9b75`) baseline:
 - **`IA-RTL-01` independently reproduced** in both router modes (`MULTI_FLIT_ENABLE=1`: `e5004001 -> e5408002`; `MULTI_FLIT_ENABLE=0`: `94010001 -> 95020002` under `out_valid=1 && out_ready=0`).
-- **All `6` omitted existing `v0.3.0` HDL suites independently passed** locally (`tb_pkg_framing` `155`, `tb_output_reservation_controller` `306`, `tb_ingress_port_controller` `87`, `tb_router_v03` `96`, `tb_mesh_2x2_v03` `50`, `tb_mesh_4x4_v03` `28`), confirming a ready baseline of **`20` suites / `22` executions**.
+- **All `6` omitted existing `v0.3.0` HDL suites independently passed** locally on Icarus `14.0 (devel)` (`tb_pkg_framing` `155`, `tb_output_reservation_controller` `306`, `tb_ingress_port_controller` `87`, `tb_router_v03` `96`, `tb_mesh_2x2_v03` `50`, `tb_mesh_4x4_v03` `28`; `722` checks total). **Registration and native Icarus `12.0` qualification remain future V04-M1 deliverables** (not yet registered or hosted-qualified).
 - **`IA-RTL-02` directly confirmed in source:** `mesh_ni_top.sv:103` permits `X_WIDTH, Y_WIDTH in [1, 16]` while `ingress_port_controller.sv:56-57` hardcodes `[29 -: X_WIDTH]` and `[27 -: Y_WIDTH]`.
 - **`I_max(L) = L / (2L + 1)` analytically re-derived** directly from `flexnoc_ni.sv:158-212`.
 - **`IA-AUTO-01/02` confirmed** default script paths (`results/synthesis`, `results/sim_perf.vvp`, `results/*_summary.*`).
@@ -61,3 +61,28 @@ The standalone file **`FlexNoC — Independent Engineering Audit and v0.4.0 Deve
 9. Approve **benchmark metric contracts**, common continuous-payload driver, open-loop workload matrix, and M6 pilot calibration gate.
 
 **No production RTL, testbench, formal harness, automation, or benchmark implementation has started.**
+
+---
+
+## V04-M0-R1 — Focused M1 Readiness Remediation
+
+**Status:** `V04-M0-R1 FOCUSED M1 READINESS REMEDIATION COMPLETE — TARGETED INDEPENDENT CODEX REVIEW PENDING`
+**Date:** 2026-12-30
+**Starting Revision:** `fd5b5b01edc90537cfb484640f7908bdc0483ca0` (tree `3808d0c60f4748676241cffe5766494a6a02ab67`)
+**Evidence Availability Disclosure:** The standalone 30 Dec 2026 Codex review file (`FlexNoC v0.4.0 — Independent V04-M0 Implementation-Readiness and Architecture Review`) is **not present in the workspace**; remediation used the supplied review requirements and direct `93c9b75` source inspection.
+
+### Four Blocking Findings Remediated (Planning Contracts Only — Implementation Pending)
+
+| Finding | Amended Sections | Key Contract Added | Status |
+| :--- | :--- | :--- | :--- |
+| **`V04-M0-R01`** | `TRACEABILITY.md §5–6`, `ROADMAP.md §2` | 13-condition strict execution classification, anchored suite-specific success records (trailing text allowed), scoped expected diagnostic policy (no stderr ignore / no broad whitelist), stdout+stderr retention, positive control + **`NC01`–`NC16`** matrix | PLANNING CONTRACT REMEDIATED — CODEX ACCEPTANCE PENDING |
+| **`V04-M0-R02`** | `TRACEABILITY.md §8`, `ROADMAP.md §1–3`, `SCOPE.md §2` | Added `scripts/run_experiments.py` to M1 scope; private CWD/`results/` isolation for hardcoded `results/benchmark_summary.json`; existing `results/synthesis/synthesis_summary.json` confirmed holding mocked timeout (`tx_skid_buffer`, `yosys_version: null`) and marked **unqualified** (left untouched); recorded both CRLF (`73E7A633...`) and canonical LF blob (`15b75a03...`) hashes | PLANNING CONTRACT REMEDIATED — CODEX ACCEPTANCE PENDING |
+| **`V04-M0-R03`** | `TRACEABILITY.md §7`, `ROADMAP.md §1–2, §6` | Verbatim **20-suite / 22-execution** inventory table (`8` legacy + `6` m5 + `6` new `v03_core`), preserved 3 C5-C seeds (`c5c42026`, `11223344`, `deadbeef`), ordered compile lists, inventory/selector checks, and **native Icarus `12.0` compatibility gate** (flagging `tb/mesh/tb_mesh_4x4_v03.sv:533-534` `'{...}` assignment literals) | PLANNING CONTRACT REMEDIATED — CODEX ACCEPTANCE PENDING |
+| **`V04-M0-R04`** | `TRACEABILITY.md §3`, `ROADMAP.md §1–3`, `SCOPE.md §2` | Moved raw-mesh baseline accounting into **M1-C**: `tb/mesh/tb_mesh_4x4_v03.sv:121-180` (`256` vs `257` pkts, `820` vs `828` flits, 8 dual-dest edges, mask `0010000010000000` — TB accounting error, not NoC loss) and `tb/mesh/tb_mesh_2x2_v03.sv:436-439` (`39`/`39` pkts, `200` vs `201` flits at `t=3555000` active-edge reset race); conditional `tb/router/tb_flexnoc_router.sv` | PLANNING CONTRACT REMEDIATED — CODEX ACCEPTANCE PENDING |
+
+### Scope, Deferred Findings & Next Gate
+
+- **Proposed M1 Organization:** Single milestone in 3 reviewable increments (**M1-A** inventory & compatibility, **M1-B** strict classification & isolation, **M1-C** raw-mesh accounting & acceptance). Production RTL stays frozen at `v0.3.0` (`93c9b75`); `IA-RTL-01` stays preserved as a known failing protocol baseline until M2a.
+- **Deferred Findings (`R05`–`R16`):** Retained with explicit gate ownership in `TRACEABILITY.md §2` (`R05`–`R08` → M2, `R11` → M2c/M3, `R09`–`R10` → M3–M5, `R12`–`R14` → M6 before M7, `R15`–`R16` → later docs/decisions).
+- **Files Unchanged:** `FLEXNOC_V0.4.0_PROTOCOL_RECONCILIATION.md`, `measurement-specification.md`, all RTL, testbenches, scripts, Python tests, CI, Makefile, historical reports, `results/synthesis_summary.json`, and existing `results/synthesis/`.
+- **Next Gate:** Targeted independent Codex follow-up review of `V04-M0-R01`–`R04` and project owner authorization before starting V04-M1.

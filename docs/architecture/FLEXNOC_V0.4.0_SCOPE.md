@@ -22,9 +22,10 @@ FlexNoC `v0.4.0` corrects the independently confirmed stalled-output ready/valid
 | Configuration | Enforce canonical coordinate-width guards (`IA-RTL-02`) without breaking supported legacy configurations | V04-M2 |
 | Anomaly Contract | Define and implement approved malformed-HEAD length rejection (`F-C4-01`) and reconcile `ANOM-08` | V04-M2 |
 | Formal | Maintained ready/valid stability, mutual-exclusion, ownership, and cover properties (failing on `v0.3.0`, passing on `v0.4.0`) | V04-M2 |
-| Regression | Register all `6` omitted existing HDL suites (`14 -> 20` suites, `16 -> 22` executions) | V04-M1 |
-| Automation | Artifact isolation (`IA-AUTO-01/02`), strict exit + marker + error detection (`IA-AUTO-03`), log retention | V04-M1 |
-| Verification | State-qualified reset/stall/error/watchdog tests, independent transaction scoreboard, counter/sampling fixes | V04-M3 |
+| Regression | Register all `6` omitted existing HDL suites (`14 -> 20` suites, `16 -> 22` executions; **prospective**, pending M1 registration & native Icarus `12.0` qualification) | V04-M1 |
+| Automation | Artifact isolation (`IA-AUTO-01/02`, incl. `scripts/run_experiments.py`), strict 13-condition classification & 16 negative controls (`IA-AUTO-03`), log retention | V04-M1 |
+| Baseline Accounting | Raw-mesh aggregate counter collapse (`IA-DV-04`, `tb_mesh_4x4_v03.sv`) and `2x2` reset-edge race (`IA-DV-07`, `tb_mesh_2x2_v03.sv`) reconciled against independent observer | V04-M1 |
+| Verification | Remaining state-qualified reset/stall/error/watchdog tests, independent transaction scoreboard, PID/seed hardening | V04-M3 |
 | Benchmark Env | Dedicated verification-side open-loop environment around `mesh_ni_top` with passive probes | V04-M4 |
 | Perf Automation | Reproducible runner, manifest provenance, freshness/schema validation, CI smoke integration | V04-M5 |
 | Pilot & Baseline | Pilot calibration (cost, warm-up, window, drain, backlog) and multi-seed standard characterization | V04-M6–M7 |
