@@ -2,20 +2,25 @@
 """
 Automated Synthesis Evaluation and Width-Aware Resource Accounting for FlexNoC using Yosys.
 Uses deferred SystemVerilog elaboration (-defer -Irtl/common), hierarchy -check,
-structured stat -json output, and write_json hierarchical register-bit accounting.
+structured stat -json output, write_json hierarchical register-bit accounting,
+complete stdout/stderr retention, and isolated per-run workspaces.
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from typing import Dict, List, Optional, Set, Tuple
 
 DEFAULT_SYNTH_TIMEOUT = 120
 DEFAULT_SYNTH_OUT_DIR = "results/synthesis"
+FRESHNESS_TOLERANCE_SEC = 2.0
 MEASUREMENT_STAGE = "proc; opt; check -assert (generic RTLIL, pre-techmap)"
 
 SEQ_CELL_TYPES = {
@@ -177,6 +182,60 @@ def find_yosys() -> Optional[str]:
     return shutil.which("yosys")
 
 
+def _decode_stream(data) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
+def _write_text_file(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+
+
+def _has_existing_synthesis_artifacts(directory: str) -> bool:
+    if not os.path.isdir(directory):
+        return False
+    for name in os.listdir(directory):
+        if name == "synthesis_summary.json" or (
+            name.startswith("synth_") and name.endswith((".json", ".ys", ".log"))
+        ):
+            return True
+    return False
+
+
+def create_run_workspace(out_dir: Optional[str] = None) -> str:
+    """
+    Resolve an isolated synthesis workspace directory.
+    - When out_dir is omitted, allocates a unique directory under OS temp storage
+      so preexisting results/synthesis/ and results/synthesis_summary.json are never modified.
+    - When out_dir is explicitly provided and empty/fresh, uses it directly.
+    - When out_dir already holds synthesis artifacts, creates a unique child run_<ts>_<uid>
+      directory so preexisting fixtures and concurrent runs never collide or overwrite.
+    """
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    uid = uuid.uuid4().hex[:12]
+
+    if out_dir is None:
+        base_root = os.path.join(tempfile.gettempdir(), "flexnoc_synthesis")
+        os.makedirs(base_root, exist_ok=True)
+        run_dir = os.path.join(base_root, f"run_{ts}_{uid}")
+        os.makedirs(run_dir, exist_ok=False)
+        return run_dir
+
+    target_dir = os.path.abspath(out_dir)
+    if _has_existing_synthesis_artifacts(target_dir):
+        run_dir = os.path.join(target_dir, f"run_{ts}_{uid}")
+        os.makedirs(run_dir, exist_ok=False)
+        return run_dir
+
+    os.makedirs(target_dir, exist_ok=True)
+    return target_dir
+
+
 def decode_yosys_param_int(raw_val) -> int:
     """Decode Yosys JSON integer or binary-string parameter encoding (never decimal on bitstrings)."""
     if isinstance(raw_val, bool):
@@ -281,7 +340,6 @@ def count_hierarchy_registers(
 
     seq_inst, reg_bits, latches, by_type_inst, by_type_bits = _walk(top_module, set())
 
-    # Collect per-child-module standalone summaries for component visibility
     child_breakdown = {}
     for mod_name in modules:
         c_inst, c_bits, _, _, _ = _walk(mod_name, set())
@@ -304,12 +362,21 @@ def parse_yosys_outputs(
     stat_path: str,
     netlist_path: str,
     top_module: str,
+    min_mtime: Optional[float] = None,
 ) -> Dict:
     """Parse and cross-validate structured Yosys stat -json and write_json outputs."""
     if not os.path.isfile(stat_path):
         raise SynthesisParseError(f"Missing statistics JSON artifact: {stat_path}")
     if not os.path.isfile(netlist_path):
         raise SynthesisParseError(f"Missing netlist JSON artifact: {netlist_path}")
+
+    if min_mtime is not None:
+        for label, path in (("statistics JSON", stat_path), ("netlist JSON", netlist_path)):
+            mtime = os.path.getmtime(path)
+            if mtime < min_mtime:
+                raise SynthesisParseError(
+                    f"Stale {label} artifact '{path}' (mtime={mtime:.3f} < min={min_mtime:.3f})."
+                )
 
     try:
         with open(stat_path, "r", encoding="utf-8") as f:
@@ -400,15 +467,19 @@ def _remove_if_exists(path: str) -> None:
 
 def synth_target(
     target: Dict,
-    results_dir: str = "results",
+    results_dir: Optional[str] = None,
     timeout: int = DEFAULT_SYNTH_TIMEOUT,
 ) -> Dict:
     """Run Yosys synthesis and structured resource accounting for one target."""
+    if results_dir is None:
+        results_dir = create_run_workspace()
     os.makedirs(results_dir, exist_ok=True)
     name = target["name"]
     ys_script = os.path.join(results_dir, f"synth_{name}.ys")
     stat_json = os.path.join(results_dir, f"synth_{name}_stat.json")
     netlist_json = os.path.join(results_dir, f"synth_{name}_netlist.json")
+    stdout_log = os.path.join(results_dir, f"synth_{name}.stdout.log")
+    stderr_log = os.path.join(results_dir, f"synth_{name}.stderr.log")
 
     # Prevent stale artifacts from a prior run from causing false passes
     _remove_if_exists(ys_script)
@@ -416,12 +487,14 @@ def synth_target(
     _remove_if_exists(netlist_json)
 
     script_text = build_yosys_script(target, stat_json, netlist_json)
-    with open(ys_script, "w", encoding="utf-8") as f:
-        f.write(script_text)
+    _write_text_file(ys_script, script_text)
 
     yosys_exe = find_yosys()
     if not yosys_exe:
-        return {"name": name, "top": target["top"], "error": "Yosys executable not found in PATH."}
+        msg = "Yosys executable not found in PATH."
+        _write_text_file(stdout_log, "")
+        _write_text_file(stderr_log, msg + "\n")
+        return {"name": name, "top": target["top"], "error": msg}
 
     t0 = time.time()
     try:
@@ -432,40 +505,68 @@ def synth_target(
             text=True,
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        dur = time.time() - t0
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        msg = f"Yosys synthesis timed out after {timeout}s."
+        _write_text_file(stdout_log, out)
+        _write_text_file(stderr_log, (err + "\n" + msg).strip() + "\n")
         return {
             "name": name,
             "top": target["top"],
-            "error": f"Yosys synthesis timed out after {timeout}s.",
-            "duration": time.time() - t0,
+            "error": msg,
+            "duration": dur,
+            "stdout_log": stdout_log.replace("\\", "/"),
+            "stderr_log": stderr_log.replace("\\", "/"),
         }
     except OSError as exc:
+        dur = time.time() - t0
+        msg = f"Failed to execute Yosys: {exc}"
+        _write_text_file(stdout_log, "")
+        _write_text_file(stderr_log, msg + "\n")
         return {
             "name": name,
             "top": target["top"],
-            "error": f"Failed to execute Yosys: {exc}",
-            "duration": time.time() - t0,
+            "error": msg,
+            "duration": dur,
+            "stdout_log": stdout_log.replace("\\", "/"),
+            "stderr_log": stderr_log.replace("\\", "/"),
         }
 
     dur = time.time() - t0
+    out = _decode_stream(res.stdout)
+    err = _decode_stream(res.stderr)
+    _write_text_file(stdout_log, out)
+    _write_text_file(stderr_log, err)
+
     if res.returncode != 0:
-        err_msg = (res.stderr or res.stdout or f"Yosys exited with code {res.returncode}").strip()
+        err_msg = (err or out or f"Yosys exited with code {res.returncode}").strip()
         return {
             "name": name,
             "top": target["top"],
             "error": err_msg,
             "returncode": res.returncode,
             "duration": dur,
+            "stdout_log": stdout_log.replace("\\", "/"),
+            "stderr_log": stderr_log.replace("\\", "/"),
         }
 
     try:
-        parsed = parse_yosys_outputs(stat_json, netlist_json, target["top"])
+        parsed = parse_yosys_outputs(
+            stat_json,
+            netlist_json,
+            target["top"],
+            min_mtime=t0 - FRESHNESS_TOLERANCE_SEC,
+        )
     except SynthesisParseError as exc:
         return {
             "name": name,
             "top": target["top"],
             "error": str(exc),
             "duration": dur,
+            "stdout_log": stdout_log.replace("\\", "/"),
+            "stderr_log": stderr_log.replace("\\", "/"),
         }
 
     return {
@@ -481,6 +582,8 @@ def synth_target(
             "script": ys_script.replace("\\", "/"),
             "stat_json": stat_json.replace("\\", "/"),
             "netlist_json": netlist_json.replace("\\", "/"),
+            "stdout_log": stdout_log.replace("\\", "/"),
+            "stderr_log": stderr_log.replace("\\", "/"),
         },
         **parsed,
     }
@@ -516,8 +619,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--out-dir",
-        default=DEFAULT_SYNTH_OUT_DIR,
-        help=f"Directory for generated synthesis artifacts and summary JSON (default: {DEFAULT_SYNTH_OUT_DIR}).",
+        default=None,
+        help="Output directory for synthesis artifacts (default: isolated directory under OS temp dir).",
     )
     return parser.parse_args(argv)
 
@@ -534,14 +637,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[ERROR] Invalid --timeout value: {args.timeout}. Must be > 0.")
         return 1
 
-    out_dir = args.out_dir
-    os.makedirs(out_dir, exist_ok=True)
-
     targets = select_targets(args.target)
     if not targets:
         valid_names = ", ".join(t["name"] for t in SYNTH_TARGETS)
         print(f"[ERROR] Unknown synthesis target '{args.target}'. Valid targets: all, legacy, m5, {valid_names}")
         return 1
+
+    out_dir = create_run_workspace(args.out_dir)
 
     yosys_version = None
     yosys_exe = find_yosys()
@@ -555,6 +657,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print("=" * 94)
     print(f" Running Yosys Synthesis Sweeps ({MEASUREMENT_STAGE})")
+    print(f" Run workspace: {out_dir}")
     print("=" * 94)
     print(
         f" {'Target':<20} | {'Top':<13} | {'Cells':>7} | {'SeqInst':>7} | "
@@ -578,7 +681,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
     out_json = os.path.join(out_dir, "synthesis_summary.json").replace("\\", "/")
-    with open(out_json, "w", encoding="utf-8") as f:
+    with open(out_json, "w", encoding="utf-8", newline="\n") as f:
         json.dump(
             {
                 "stage": MEASUREMENT_STAGE,
@@ -586,6 +689,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "targets_requested": len(targets),
                 "targets_passed": len(summary),
                 "targets_failed": len(failures),
+                "work_dir": out_dir.replace("\\", "/"),
                 "results": summary,
                 "failures": failures,
             },
