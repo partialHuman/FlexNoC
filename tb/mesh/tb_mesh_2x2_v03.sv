@@ -51,11 +51,37 @@ module tb_mesh_2x2_v03;
     int flits_delivered = 0;
     int interleaving_violations = 0;
 
-    // Autonomous Monitor State per Node
+    // Cumulative per-node counters (retained across mid-run resets; never share NBA increments across loop iterations)
+    int         node_flits_rx_total     [0:NUM_NODES-1];
+    int         node_packets_rx_total   [0:NUM_NODES-1];
+    int         node_interleaving_total [0:NUM_NODES-1];
+
+    // Autonomous Monitor State per Node (cleared on reset)
     bit         node_in_packet   [0:NUM_NODES-1];
     logic [7:0] node_active_id   [0:NUM_NODES-1];
     int         node_flits_rx    [0:NUM_NODES-1];
     int         node_packets_rx  [0:NUM_NODES-1];
+
+    // Single-writer initialization for cumulative per-node counters
+    initial begin
+        for (int n = 0; n < int'(NUM_NODES); n++) begin
+            node_flits_rx_total[n]     = 0;
+            node_packets_rx_total[n]   = 0;
+            node_interleaving_total[n] = 0;
+        end
+    end
+
+    // Single aggregate reduction (prevents simultaneous-update NBA collapse)
+    always_comb begin
+        flits_delivered         = 0;
+        packets_delivered       = 0;
+        interleaving_violations = 0;
+        for (int n = 0; n < int'(NUM_NODES); n++) begin
+            flits_delivered         += node_flits_rx_total[n];
+            packets_delivered       += node_packets_rx_total[n];
+            interleaving_violations += node_interleaving_total[n];
+        end
+    end
 
     // Clock generator (100 MHz)
     initial clk = 0;
@@ -104,7 +130,6 @@ module tb_mesh_2x2_v03;
                 node_flits_rx[n]   <= 0;
                 node_packets_rx[n] <= 0;
             end
-            interleaving_violations <= 0;
         end else begin
             for (int n = 0; n < int'(NUM_NODES); n++) begin
                 if (out_local_valid[n] && out_local_ready[n]) begin
@@ -113,23 +138,23 @@ module tb_mesh_2x2_v03;
                     flit = out_local_data[(n*DATA_WIDTH) +: DATA_WIDTH];
                     ftype = flit_type_e'(flit[31:30]);
 
-                    node_flits_rx[n] <= node_flits_rx[n] + 1;
-                    flits_delivered <= flits_delivered + 1;
+                    node_flits_rx[n]       <= node_flits_rx[n] + 1;
+                    node_flits_rx_total[n] <= node_flits_rx_total[n] + 1;
 
                     case (ftype)
                         FLIT_SINGLE: begin
                             if (node_in_packet[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: FLIT_SINGLE mid-packet 0x%0h!", n, node_active_id[n]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
-                            node_packets_rx[n] <= node_packets_rx[n] + 1;
-                            packets_delivered <= packets_delivered + 1;
+                            node_packets_rx[n]       <= node_packets_rx[n] + 1;
+                            node_packets_rx_total[n] <= node_packets_rx_total[n] + 1;
                         end
 
                         FLIT_HEAD: begin
                             if (node_in_packet[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: FLIT_HEAD arrived while locked to 0x%0h!", n, node_active_id[n]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
                             node_in_packet[n] <= 1'b1;
                             node_active_id[n] <= flit[21:14];
@@ -139,7 +164,7 @@ module tb_mesh_2x2_v03;
                             if (!node_in_packet[n] || flit[29:22] != node_active_id[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: BODY interleaving! Exp 0x%0h, Got 0x%0h",
                                          n, node_active_id[n], flit[29:22]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
                         end
 
@@ -147,11 +172,11 @@ module tb_mesh_2x2_v03;
                             if (!node_in_packet[n] || flit[29:22] != node_active_id[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: TAIL interleaving! Exp 0x%0h, Got 0x%0h",
                                          n, node_active_id[n], flit[29:22]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
-                            node_in_packet[n] <= 1'b0;
-                            node_packets_rx[n] <= node_packets_rx[n] + 1;
-                            packets_delivered <= packets_delivered + 1;
+                            node_in_packet[n]        <= 1'b0;
+                            node_packets_rx[n]       <= node_packets_rx[n] + 1;
+                            node_packets_rx_total[n] <= node_packets_rx_total[n] + 1;
                         end
                     endcase
                 end
@@ -188,31 +213,35 @@ module tb_mesh_2x2_v03;
 
     task automatic reset_mesh();
         clear_inputs();
+        @(negedge clk);
         rst_n = 0;
-        #25;
+        repeat (2) @(posedge clk);
+        @(negedge clk);
         rst_n = 1;
-        #10;
         @(posedge clk); #1;
     endtask
 
     // Injects a single flit into a specific node's injection FIFO
     task automatic inject_node_flit(input int node, input logic [DATA_WIDTH-1:0] flit);
         int inject_timeout = 0;
+        bit accepted;
         in_local_data[(node*DATA_WIDTH) +: DATA_WIDTH] = flit;
         in_local_valid[node] = 1'b1;
 
         do begin
             @(posedge clk);
+            accepted = in_local_ready[node];
             inject_timeout++;
             if (inject_timeout > 200) begin
                 $display("[FATAL] inject_node_flit timed out waiting for in_local_ready[%0d] at time %0t! flit=0x%08x", node, $time, flit);
                 $finish(1);
             end
-        end while (!in_local_ready[node]);
+        end while (!accepted);
 
+        // Drive deassertion off the active clock edge to avoid sampling races
+        #1;
         in_local_valid[node] = 1'b0;
         in_local_data[(node*DATA_WIDTH) +: DATA_WIDTH] = '0;
-        #1;
     endtask
 
     // Sends a complete packet of length len from src_node to (dst_x, dst_y)
@@ -267,10 +296,10 @@ module tb_mesh_2x2_v03;
         $display("\n--- TC-01: Reset & Mesh Readiness ---");
         clear_inputs();
         rst_n = 0;
-        #25;
+        repeat (2) @(posedge clk);
+        @(negedge clk);
         check("TC-01a: mesh_ready is LOW during reset", mesh_ready === 1'b0);
         rst_n = 1;
-        #10;
         @(posedge clk); #1;
         check("TC-01b: mesh_ready is HIGH after reset release", mesh_ready === 1'b1);
         check("TC-01c: status_framing_err is 0", status_framing_err === 4'b0000);
@@ -434,10 +463,12 @@ module tb_mesh_2x2_v03;
             join_none
 
             repeat (5) @(posedge clk);
-            // Assert reset mid-packet and kill background injection
+            // Assert reset strictly off the active clock edge to avoid sampling races
+            @(negedge clk);
             rst_n = 0;
             disable fork;
-            #30;
+            repeat (2) @(posedge clk);
+            @(negedge clk);
             check("TC-09a: mesh_ready deasserts during mid-flight reset", mesh_ready === 1'b0);
 
             reset_mesh();

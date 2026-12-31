@@ -52,18 +52,60 @@ module tb_mesh_4x4_v03;
     int flits_delivered = 0;
     int interleaving_violations = 0;
 
-    // Autonomous Monitor State per Node
+    // Cumulative per-node counters (retained across mid-run resets; never share NBA increments across loop iterations)
+    int          node_flits_rx_total     [0:NUM_NODES-1];
+    int          node_packets_rx_total   [0:NUM_NODES-1];
+    int          node_interleaving_total [0:NUM_NODES-1];
+    int unsigned node_total_latency      [0:NUM_NODES-1];
+    int unsigned node_measured_packets   [0:NUM_NODES-1];
+
+    // Autonomous Monitor State per Node (cleared on reset)
     bit         node_in_packet   [0:NUM_NODES-1];
     logic [7:0] node_active_id   [0:NUM_NODES-1];
     int         node_flits_rx    [0:NUM_NODES-1];
     int         node_packets_rx  [0:NUM_NODES-1];
 
-    // Performance Tracking
+    // Performance Tracking (explicit ownership/validity per PID)
     int unsigned cycle_count = 0;
-    int unsigned pkt_inject_time [0:255];
-    int unsigned pkt_latency     [0:255];
+    int unsigned pkt_inject_time   [0:255];
+    bit          pkt_inject_valid  [0:255];
+    int unsigned pkt_latency       [0:255];
+    bit          pkt_latency_valid [0:255];
     int unsigned total_latency = 0;
     int unsigned measured_packets = 0;
+
+    // Single-writer initialization for cumulative per-node counters and PID tables
+    initial begin
+        for (int n = 0; n < int'(NUM_NODES); n++) begin
+            node_flits_rx_total[n]     = 0;
+            node_packets_rx_total[n]   = 0;
+            node_interleaving_total[n] = 0;
+            node_total_latency[n]      = 0;
+            node_measured_packets[n]   = 0;
+        end
+        for (int p = 0; p < 256; p++) begin
+            pkt_inject_time[p]   = 0;
+            pkt_inject_valid[p]  = 1'b0;
+            pkt_latency[p]       = 0;
+            pkt_latency_valid[p] = 1'b0;
+        end
+    end
+
+    // Single aggregate reduction (prevents simultaneous-update NBA collapse)
+    always_comb begin
+        flits_delivered         = 0;
+        packets_delivered       = 0;
+        interleaving_violations = 0;
+        total_latency           = 0;
+        measured_packets        = 0;
+        for (int n = 0; n < int'(NUM_NODES); n++) begin
+            flits_delivered         += node_flits_rx_total[n];
+            packets_delivered       += node_packets_rx_total[n];
+            interleaving_violations += node_interleaving_total[n];
+            total_latency           += node_total_latency[n];
+            measured_packets        += node_measured_packets[n];
+        end
+    end
 
     // Clock generator (100 MHz, 10 ns period)
     initial clk = 0;
@@ -116,8 +158,29 @@ module tb_mesh_4x4_v03;
                 node_flits_rx[n]   <= 0;
                 node_packets_rx[n] <= 0;
             end
-            interleaving_violations <= 0;
+            for (int p = 0; p < 256; p++) begin
+                pkt_inject_time[p]  <= 0;
+                pkt_inject_valid[p] <= 1'b0;
+            end
         end else begin
+            // Record accepted first-flit injection timestamps for all injection paths
+            // (covers both send_packet and manual inject_node_flit such as TC-08 PID 0x88)
+            for (int n = 0; n < int'(NUM_NODES); n++) begin
+                if (in_local_valid[n] && in_local_ready[n]) begin
+                    logic [DATA_WIDTH-1:0] tx_flit;
+                    flit_type_e            tx_ftype;
+                    logic [7:0]            tx_pid;
+                    tx_flit  = in_local_data[(n*DATA_WIDTH) +: DATA_WIDTH];
+                    tx_ftype = flit_type_e'(tx_flit[31:30]);
+                    if (tx_ftype == FLIT_SINGLE || tx_ftype == FLIT_HEAD) begin
+                        tx_pid = tx_flit[21:14];
+                        pkt_inject_time[tx_pid]  <= cycle_count;
+                        pkt_inject_valid[tx_pid] <= 1'b1;
+                        pkt_latency_valid[tx_pid] <= 1'b0;
+                    end
+                end
+            end
+
             for (int n = 0; n < int'(NUM_NODES); n++) begin
                 if (out_local_valid[n] && out_local_ready[n]) begin
                     logic [DATA_WIDTH-1:0] flit;
@@ -126,22 +189,24 @@ module tb_mesh_4x4_v03;
                     flit = out_local_data[(n*DATA_WIDTH) +: DATA_WIDTH];
                     ftype = flit_type_e'(flit[31:30]);
 
-                    node_flits_rx[n] <= node_flits_rx[n] + 1;
-                    flits_delivered <= flits_delivered + 1;
+                    node_flits_rx[n]       <= node_flits_rx[n] + 1;
+                    node_flits_rx_total[n] <= node_flits_rx_total[n] + 1;
 
                     case (ftype)
                         FLIT_SINGLE: begin
                             rx_pid = flit[21:14];
                             if (node_in_packet[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: FLIT_SINGLE mid-packet 0x%0h!", n, node_active_id[n]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
-                            node_packets_rx[n] <= node_packets_rx[n] + 1;
-                            packets_delivered <= packets_delivered + 1;
-                            if (pkt_inject_time[rx_pid] > 0) begin
-                                pkt_latency[rx_pid] <= cycle_count - pkt_inject_time[rx_pid];
-                                total_latency <= total_latency + (cycle_count - pkt_inject_time[rx_pid]);
-                                measured_packets <= measured_packets + 1;
+                            node_packets_rx[n]       <= node_packets_rx[n] + 1;
+                            node_packets_rx_total[n] <= node_packets_rx_total[n] + 1;
+                            if (pkt_inject_valid[rx_pid]) begin
+                                pkt_latency[rx_pid]      <= cycle_count - pkt_inject_time[rx_pid];
+                                pkt_latency_valid[rx_pid] <= 1'b1;
+                                pkt_inject_valid[rx_pid] <= 1'b0;
+                                node_total_latency[n]    <= node_total_latency[n] + (cycle_count - pkt_inject_time[rx_pid]);
+                                node_measured_packets[n] <= node_measured_packets[n] + 1;
                             end
                         end
 
@@ -149,7 +214,7 @@ module tb_mesh_4x4_v03;
                             rx_pid = flit[21:14];
                             if (node_in_packet[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: FLIT_HEAD arrived while locked to 0x%0h!", n, node_active_id[n]);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
                             node_in_packet[n] <= 1'b1;
                             node_active_id[n] <= rx_pid;
@@ -160,7 +225,7 @@ module tb_mesh_4x4_v03;
                             if (!node_in_packet[n] || rx_pid != node_active_id[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: BODY interleaving! Exp 0x%0h, Got 0x%0h",
                                          n, node_active_id[n], rx_pid);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
                         end
 
@@ -169,15 +234,17 @@ module tb_mesh_4x4_v03;
                             if (!node_in_packet[n] || rx_pid != node_active_id[n]) begin
                                 $display("[INTERLEAVING FATAL] Node %0d: TAIL interleaving! Exp 0x%0h, Got 0x%0h",
                                          n, node_active_id[n], rx_pid);
-                                interleaving_violations <= interleaving_violations + 1;
+                                node_interleaving_total[n] <= node_interleaving_total[n] + 1;
                             end
-                            node_in_packet[n] <= 1'b0;
-                            node_packets_rx[n] <= node_packets_rx[n] + 1;
-                            packets_delivered <= packets_delivered + 1;
-                            if (pkt_inject_time[rx_pid] > 0) begin
-                                pkt_latency[rx_pid] <= cycle_count - pkt_inject_time[rx_pid];
-                                total_latency <= total_latency + (cycle_count - pkt_inject_time[rx_pid]);
-                                measured_packets <= measured_packets + 1;
+                            node_in_packet[n]        <= 1'b0;
+                            node_packets_rx[n]       <= node_packets_rx[n] + 1;
+                            node_packets_rx_total[n] <= node_packets_rx_total[n] + 1;
+                            if (pkt_inject_valid[rx_pid]) begin
+                                pkt_latency[rx_pid]      <= cycle_count - pkt_inject_time[rx_pid];
+                                pkt_latency_valid[rx_pid] <= 1'b1;
+                                pkt_inject_valid[rx_pid] <= 1'b0;
+                                node_total_latency[n]    <= node_total_latency[n] + (cycle_count - pkt_inject_time[rx_pid]);
+                                node_measured_packets[n] <= node_measured_packets[n] + 1;
                             end
                         end
                     endcase
@@ -215,31 +282,35 @@ module tb_mesh_4x4_v03;
 
     task automatic reset_mesh();
         clear_inputs();
+        @(negedge clk);
         rst_n = 0;
-        #25;
+        repeat (2) @(posedge clk);
+        @(negedge clk);
         rst_n = 1;
-        #10;
         @(posedge clk); #1;
     endtask
 
     // Injects a single flit with backpressure timeout guard
     task automatic inject_node_flit(input int node, input logic [DATA_WIDTH-1:0] flit);
         int inject_timeout = 0;
+        bit accepted;
         in_local_data[(node*DATA_WIDTH) +: DATA_WIDTH] = flit;
         in_local_valid[node] = 1'b1;
 
         do begin
             @(posedge clk);
+            accepted = in_local_ready[node];
             inject_timeout++;
             if (inject_timeout > 500) begin
                 $display("[FATAL] inject_node_flit timed out waiting for in_local_ready[%0d] at time %0t! flit=0x%08x", node, $time, flit);
                 $finish(1);
             end
-        end while (!in_local_ready[node]);
+        end while (!accepted);
 
+        // Drive deassertion off the active clock edge to avoid sampling races
+        #1;
         in_local_valid[node] = 1'b0;
         in_local_data[(node*DATA_WIDTH) +: DATA_WIDTH] = '0;
-        #1;
     endtask
 
     // Injects a complete packet with performance time tracking
@@ -258,7 +329,6 @@ module tb_mesh_4x4_v03;
 
         packets_injected++;
         flits_injected += len;
-        pkt_inject_time[pid] = cycle_count;
 
         if (len == 1) begin
             inject_node_flit(src_node, create_single_flit(dx, dy, sx, sy, pid, 14'h1111));
@@ -295,10 +365,10 @@ module tb_mesh_4x4_v03;
         $display("\n--- TC-01: 4x4 Mesh Reset & Readiness ---");
         clear_inputs();
         rst_n = 0;
-        #25;
+        repeat (2) @(posedge clk);
+        @(negedge clk);
         check("TC-01a: mesh_ready is LOW during reset across all 16 routers", mesh_ready === 1'b0);
         rst_n = 1;
-        #10;
         @(posedge clk); #1;
         check("TC-01b: mesh_ready asserts HIGH when all 16 routers are ready", mesh_ready === 1'b1);
         check("TC-01c: status_framing_err is zero across all 16 nodes", status_framing_err === 16'h0000);
@@ -493,10 +563,12 @@ module tb_mesh_4x4_v03;
             join_none
 
             repeat (6) @(posedge clk);
-            // Assert reset mid-packet and terminate background thread
+            // Assert reset strictly off the active clock edge to avoid sampling races
+            @(negedge clk);
             rst_n = 0;
             disable fork;
-            #30;
+            repeat (2) @(posedge clk);
+            @(negedge clk);
             check("TC-09a: mesh_ready deasserts during mid-flight grid reset", mesh_ready === 1'b0);
 
             reset_mesh();
@@ -530,8 +602,18 @@ module tb_mesh_4x4_v03;
             int target_nodes[6];
             int hop_counts[6];
             int hop_latencies[6];
-            target_nodes = '{1, 5, 6, 10, 11, 15};
-            hop_counts   = '{1, 2, 3, 4, 5, 6};
+            target_nodes[0] = 1;
+            target_nodes[1] = 5;
+            target_nodes[2] = 6;
+            target_nodes[3] = 10;
+            target_nodes[4] = 11;
+            target_nodes[5] = 15;
+            hop_counts[0]   = 1;
+            hop_counts[1]   = 2;
+            hop_counts[2]   = 3;
+            hop_counts[3]   = 4;
+            hop_counts[4]   = 5;
+            hop_counts[5]   = 6;
 
             for (int h = 0; h < 6; h++) begin
                 int dst;
