@@ -3,9 +3,11 @@
 Unit tests for scripts/run_synthesis.py.
 Covers target registry, deferred Yosys script construction, width-aware
 hierarchical register-bit accounting (Cases A-H), structured stat/netlist
-validation, stale artifact cleanup, and failure propagation.
+validation, stale artifact cleanup, workspace isolation (NC11/NC16),
+and failure propagation. Every writing test uses TemporaryDirectory().
 """
 
+import concurrent.futures
 import io
 import json
 import os
@@ -72,15 +74,15 @@ class TestSynthesisRegistryAndScript(unittest.TestCase):
     def test_yosys_script_uses_deferred_elaboration_and_json_exports(self):
         tgt = run_synthesis.select_targets("mesh_ni_top_4x4")[0]
         script = run_synthesis.build_yosys_script(
-            tgt, "results/synth_mesh_ni_top_4x4_stat.json", "results/synth_mesh_ni_top_4x4_netlist.json"
+            tgt, "tmp/synth_mesh_ni_top_4x4_stat.json", "tmp/synth_mesh_ni_top_4x4_netlist.json"
         )
         self.assertIn("read_verilog -sv -defer -Irtl/common rtl/arbitration/output_reservation_controller.sv", script)
         self.assertIn("read_verilog -sv -defer -Irtl/common rtl/ni/flexnoc_ni.sv", script)
         self.assertIn("read_verilog -sv -defer -Irtl/common rtl/network/mesh_ni_top.sv", script)
         self.assertIn("hierarchy -check -top mesh_ni_top -chparam MESH_WIDTH 4 -chparam MESH_HEIGHT 4", script)
         self.assertIn("check -assert", script)
-        self.assertIn("tee -q -o results/synth_mesh_ni_top_4x4_stat.json stat -json", script)
-        self.assertIn("write_json results/synth_mesh_ni_top_4x4_netlist.json", script)
+        self.assertIn("tee -q -o tmp/synth_mesh_ni_top_4x4_stat.json stat -json", script)
+        self.assertIn("write_json tmp/synth_mesh_ni_top_4x4_netlist.json", script)
 
 
 class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
@@ -125,7 +127,6 @@ class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
             }
         }
         res = run_synthesis.count_hierarchy_registers(netlist, "top")
-        # Each mid has 2*4 + 3 = 11 bits (3 instances). Two mids = 22 bits (6 instances) + 1 top bit = 23 bits, 7 instances.
         self.assertEqual(res["sequential_instances"], 7)
         self.assertEqual(res["register_bits"], 23)
 
@@ -148,24 +149,14 @@ class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
         }
         res = run_synthesis.count_hierarchy_registers(netlist, "top")
         self.assertEqual(res["sequential_instances"], 6)
-        self.assertEqual(res["register_bits"], 1 + 2 + 3 + 4 + 5 + 6)
+        self.assertEqual(res["register_bits"], 21)
 
     def test_case_e_malformed_width_raises_parse_error(self):
-        bad_netlist = {
-            "modules": {
-                "top": {
-                    "cells": {
-                        "r_bad": {"type": "$dffe", "parameters": {}},
-                    }
-                }
-            }
-        }
+        bad_netlist = {"modules": {"top": {"cells": {"r_bad": {"type": "$dffe", "parameters": {}}}}}}
         with self.assertRaises(run_synthesis.SynthesisParseError):
             run_synthesis.count_hierarchy_registers(bad_netlist, "top")
-
         with self.assertRaises(run_synthesis.SynthesisParseError):
             run_synthesis.decode_yosys_param_int("0000")
-
         with self.assertRaises(run_synthesis.SynthesisParseError):
             run_synthesis.decode_yosys_param_int("invalid")
 
@@ -173,17 +164,9 @@ class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stat_p = os.path.join(tmp, "stat.json")
             net_p = os.path.join(tmp, "net.json")
-            with open(stat_p, "w") as f:
-                json.dump(
-                    _make_stat_json(
-                        2,
-                        {"$dffe": 1, "$mem_v2": 1},
-                        num_memories=1,
-                        num_memory_bits=512,
-                    ),
-                    f,
-                )
-            with open(net_p, "w") as f:
+            with open(stat_p, "w", encoding="utf-8") as f:
+                json.dump(_make_stat_json(2, {"$dffe": 1, "$mem_v2": 1}, num_memories=1, num_memory_bits=512), f)
+            with open(net_p, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "modules": {
@@ -203,16 +186,16 @@ class TestRegisterWidthAndHierarchyAccounting(unittest.TestCase):
             self.assertEqual(parsed["num_memory_bits"], 512)
 
 
-class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
+class TestSynthesisFailureAndIsolation(unittest.TestCase):
     @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
     @patch("scripts.run_synthesis.subprocess.run")
     def test_stale_artifacts_removed_before_failed_run(self, mock_run, _mock_find):
         with tempfile.TemporaryDirectory() as tmp:
             stat_p = os.path.join(tmp, "synth_tx_skid_buffer_stat.json")
             net_p = os.path.join(tmp, "synth_tx_skid_buffer_netlist.json")
-            with open(stat_p, "w") as f:
+            with open(stat_p, "w", encoding="utf-8") as f:
                 json.dump(_make_stat_json(1, {"$dffe": 1}), f)
-            with open(net_p, "w") as f:
+            with open(net_p, "w", encoding="utf-8") as f:
                 json.dump({"modules": {"tx_skid_buffer": {"cells": {"r": {"type": "$dffe", "parameters": {"WIDTH": "01"}}}}}}, f)
 
             mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="ERROR: Hierarchy check failed")
@@ -224,42 +207,59 @@ class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
 
     @patch("scripts.run_synthesis.find_yosys", return_value=None)
     def test_missing_yosys_returns_nonzero(self, _mock_find):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = run_synthesis.main(["tx_skid_buffer"])
-        self.assertEqual(rc, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_synthesis.main(["tx_skid_buffer", "--out-dir", tmp])
+            self.assertEqual(rc, 1)
 
     @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
     @patch("scripts.run_synthesis.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["yosys"], timeout=5))
-    def test_timeout_returns_nonzero(self, _mock_run, _mock_find):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = run_synthesis.main(["tx_skid_buffer"])
-        self.assertEqual(rc, 1)
-        self.assertIn("timed out", buf.getvalue())
+    def test_timeout_returns_nonzero_and_preserves_fixture_nc11(self, _mock_run, _mock_find):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture_path = os.path.join(tmp, "synthesis_summary.json")
+            original_payload = {"sentinel": "preexisting-fixture", "targets_passed": 11}
+            with open(fixture_path, "w", encoding="utf-8") as f:
+                json.dump(original_payload, f)
+            with open(fixture_path, "rb") as f:
+                original_bytes = f.read()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_synthesis.main(["tx_skid_buffer", "--out-dir", tmp])
+            self.assertEqual(rc, 1)
+            self.assertIn("timed out", buf.getvalue())
+            # NC11: preexisting fixture in populated dir MUST remain untouched byte-for-byte
+            with open(fixture_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
 
     def test_malformed_json_and_latch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             stat_p = os.path.join(tmp, "stat.json")
             net_p = os.path.join(tmp, "net.json")
-            with open(stat_p, "w") as f:
+            with open(stat_p, "w", encoding="utf-8") as f:
                 f.write("{bad json")
-            with open(net_p, "w") as f:
+            with open(net_p, "w", encoding="utf-8") as f:
                 f.write("{}")
             with self.assertRaises(run_synthesis.SynthesisParseError):
                 run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
 
-            with open(stat_p, "w") as f:
+            with open(stat_p, "w", encoding="utf-8") as f:
                 json.dump(_make_stat_json(1, {"$dlatch": 1}), f)
-            with open(net_p, "w") as f:
+            with open(net_p, "w", encoding="utf-8") as f:
                 json.dump({"modules": {"top": {"cells": {"l0": {"type": "$dlatch", "parameters": {}}}}}}, f)
             with self.assertRaises(run_synthesis.SynthesisParseError):
                 run_synthesis.parse_yosys_outputs(stat_p, net_p, "top")
 
-    def test_default_out_dir_isolates_from_historical_summary(self):
-        self.assertEqual(run_synthesis.DEFAULT_SYNTH_OUT_DIR, "results/synthesis")
+    def test_default_workspace_isolates_from_repo_results(self):
         args = run_synthesis.parse_args([])
-        self.assertEqual(args.out_dir, "results/synthesis")
+        self.assertIsNone(args.out_dir)
+        ws = run_synthesis.create_run_workspace(None)
+        try:
+            self.assertFalse(os.path.abspath(ws).startswith(os.path.join(REPO_ROOT, "results")))
+        finally:
+            if os.path.isdir(ws):
+                os.rmdir(ws)
 
     @patch("scripts.run_synthesis.find_yosys", return_value="yosys")
     @patch("scripts.run_synthesis.subprocess.run")
@@ -268,9 +268,11 @@ class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
             def _fake_run(cmd, **_kwargs):
                 if "-V" in cmd:
                     return MagicMock(returncode=0, stdout="Yosys 0.70+219\n", stderr="")
-                with open(os.path.join(tmp, "synth_tx_skid_buffer_stat.json"), "w") as f:
+                script_p = cmd[cmd.index("-s") + 1]
+                run_dir = os.path.dirname(script_p)
+                with open(os.path.join(run_dir, "synth_tx_skid_buffer_stat.json"), "w", encoding="utf-8") as f:
                     json.dump(_make_stat_json(23, {"$adffe": 3, "$dffe": 2}), f)
-                with open(os.path.join(tmp, "synth_tx_skid_buffer_netlist.json"), "w") as f:
+                with open(os.path.join(run_dir, "synth_tx_skid_buffer_netlist.json"), "w", encoding="utf-8") as f:
                     json.dump(
                         {
                             "modules": {
@@ -296,10 +298,22 @@ class TestSynthesisFailureAndStaleProtection(unittest.TestCase):
             self.assertEqual(rc, 0)
             summary_p = os.path.join(tmp, "synthesis_summary.json")
             self.assertTrue(os.path.isfile(summary_p))
-            data = json.load(open(summary_p))
+            with open(summary_p, encoding="utf-8") as f:
+                data = json.load(f)
             self.assertEqual(data["yosys_version"], "Yosys 0.70+219")
             self.assertEqual(data["targets_passed"], 1)
             self.assertEqual(data["results"][0]["register_bits"], 68)
+
+            # NC16: concurrent repeated run against populated tmp creates isolated child run dirs
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(run_synthesis.main, ["tx_skid_buffer", "--out-dir", tmp])
+                f2 = pool.submit(run_synthesis.main, ["tx_skid_buffer", "--out-dir", tmp])
+                self.assertEqual(f1.result(), 0)
+                self.assertEqual(f2.result(), 0)
+            child_runs = [d for d in os.listdir(tmp) if d.startswith("run_") and os.path.isdir(os.path.join(tmp, d))]
+            self.assertEqual(len(child_runs), 2)
+            for cr in child_runs:
+                self.assertTrue(os.path.isfile(os.path.join(tmp, cr, "synthesis_summary.json")))
 
     def test_setup_env_uses_os_pathsep_and_respects_platform(self):
         with patch.object(run_synthesis.os, "name", "posix"), patch.object(run_synthesis.os, "pathsep", ":"), patch.dict(
